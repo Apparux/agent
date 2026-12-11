@@ -25,14 +25,14 @@ enum Family {
     V6,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize)]
 struct Target {
     carrier: Carrier,
     family: Family,
     host: String,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 struct Targets {
     interval_secs: u32,
     targets: [Target; 6],
@@ -80,19 +80,14 @@ async fn probe(target: Target, has_ipv6: bool) -> Reading {
         hops: Vec::new(),
         error: None,
     };
-    if target.family == Family::V6 && !has_ipv6 {
-        reading.error = Some("no_ipv6");
-        return reading;
-    }
-    let resolved = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::lookup_host((target.host.as_str(), 0)),
-    )
-    .await;
+    // Let the kernel check the resolved route. The reported interface list may omit a working tunnel.
+    let resolved =
+        tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((target.host.as_str(), 0)))
+            .await;
     let Some(destination) = resolved.ok().and_then(Result::ok).and_then(|mut addrs| {
         addrs.find(|addr| addr.is_ipv6() == (target.family == Family::V6)).map(|addr| addr.ip())
     }) else {
-        reading.error = Some("dns_error");
+        reading.error = Some(if target.family == Family::V6 && !has_ipv6 { "no_ipv6" } else { "dns_error" });
         return reading;
     };
     #[cfg(target_os = "linux")]
@@ -122,9 +117,7 @@ pub(super) struct Schedule {
 impl Schedule {
     pub fn configure(&mut self, params: serde_json::Value) -> anyhow::Result<()> {
         let config = Targets::parse(params)?;
-        if self.config.as_ref() == Some(&config) {
-            return Ok(());
-        }
+        // The hub also reissues the current targets before a manual run to retire the previous batch.
         self.running = JoinSet::new();
         self.due = Some(Instant::now() + jitter(config.interval_secs.min(30)));
         self.config = Some(config);
@@ -173,19 +166,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_routable_ipv6_target_is_probed_even_without_an_advertised_address() {
+        if std::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return;
+        }
+        let target = Target { carrier: Carrier::Ct, family: Family::V6, host: "::1".into() };
+        let reading = probe(target, false).await;
+        assert_eq!(reading.hops, ["::1"]);
+        assert_eq!(reading.error, None);
+    }
+
     #[tokio::test]
     async fn targets_and_run_use_the_rpc_wire_shapes() {
         let targets: Vec<_> = ["v4", "v6"]
             .into_iter()
             .flat_map(|family| {
-                ["ct", "cu", "cm"].map(|carrier| {
-                    json!({"family": family, "carrier": carrier, "host": "invalid port:99"})
-                })
+                ["ct", "cu", "cm"]
+                    .map(|carrier| json!({"family": family, "carrier": carrier, "host": "invalid port:99"}))
             })
             .collect();
         let params = json!({"interval_secs":43200,"targets":targets});
         let mut schedule = Schedule::default();
         schedule.configure(params.clone()).unwrap();
+        schedule.running.spawn(std::future::pending());
+        schedule.configure(params.clone()).unwrap();
+        assert!(schedule.running.is_empty());
         let mut duplicate = params.clone();
         duplicate["targets"][1] = params["targets"][0].clone();
         assert!(schedule.configure(duplicate).is_err());

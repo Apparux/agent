@@ -15,9 +15,10 @@ const MAX_HOPS: u8 = 30;
 const HOP_WAIT: Duration = Duration::from_millis(450);
 const ROUND_LIMIT: Duration = Duration::from_secs(28);
 
-struct Reply {
-    from: IpAddr,
-    end: bool,
+enum Reply {
+    Hop(IpAddr),
+    Reached,
+    Unreachable(IpAddr),
 }
 
 /// Linux ip(7), ipv6(7) and recvmsg(2): MSG_ERRQUEUE returns sock_extended_err followed by
@@ -46,7 +47,7 @@ fn reply(fd: RawFd, destination: IpAddr, echo: bool) -> io::Result<Reply> {
             return Err(io::Error::last_os_error());
         }
         if !echo || (n >= 8 && packet[0] == if destination.is_ipv4() { 0 } else { 129 }) {
-            return Ok(Reply { from: destination, end: true });
+            return Ok(Reply::Reached);
         }
         return Err(io::ErrorKind::WouldBlock.into());
     }
@@ -77,7 +78,13 @@ fn reply(fd: RawFd, destination: IpAddr, echo: bool) -> io::Result<Reply> {
                     }
                     _ => return Err(io::Error::from_raw_os_error(detail.ee_errno as i32)),
                 };
-                return Ok(Reply { from, end: detail.ee_type != if v4 { 11 } else { 3 } });
+                // RFC 792 / RFC 4443: only the destination's closed UDP port confirms delivery.
+                // An administrator-prohibited reply from that same address still warrants trying echo.
+                return Ok(match (v4, detail.ee_type, detail.ee_code) {
+                    (true, 11, 0) | (false, 3, 0) => Reply::Hop(from),
+                    (true, 3, 3) | (false, 1, 4) if !echo && from == destination => Reply::Reached,
+                    _ => Reply::Unreachable(from),
+                });
             }
             header = libc::CMSG_NXTHDR(&msg, header);
         }
@@ -110,7 +117,11 @@ async fn hop(ip: IpAddr, ttl: u8, echo: bool) -> io::Result<Reply> {
     // SAFETY: setsockopt reads one c_int for either RECVERR option on an owned socket.
     let set = unsafe {
         libc::setsockopt(
-            socket.as_raw_fd(), level, opt, std::ptr::from_ref(&on).cast(), size_of_val(&on) as _,
+            socket.as_raw_fd(),
+            level,
+            opt,
+            std::ptr::from_ref(&on).cast(),
+            size_of_val(&on) as _,
         )
     };
     if set < 0 {
@@ -138,18 +149,24 @@ async fn walk(ip: IpAddr, echo: bool, deadline: Instant) -> Trace {
             break;
         }
         match timeout_at(deadline.min(now + HOP_WAIT), hop(ip, ttl, echo)).await {
-            Ok(Ok(reply)) => {
-                trace.hops.push(Some(reply.from));
-                if reply.end || reply.from == ip {
-                    trace.reached = reply.from == ip;
-                    trace.error = (!trace.reached).then_some("unreachable");
-                    return trace;
-                }
+            Ok(Ok(Reply::Hop(from))) => trace.hops.push(Some(from)),
+            Ok(Ok(Reply::Reached)) => {
+                trace.hops.push(Some(ip));
+                trace.reached = true;
+                return trace;
+            }
+            Ok(Ok(Reply::Unreachable(from))) => {
+                trace.hops.push(Some(from));
+                trace.error = Some("unreachable");
+                return trace;
             }
             Ok(Err(e)) => {
                 trace.error = Some(match e.raw_os_error() {
                     Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL | libc::ENETUNREACH)
-                        if ip.is_ipv6() && trace.hops.is_empty() => "no_ipv6",
+                        if ip.is_ipv6() && trace.hops.is_empty() =>
+                    {
+                        "no_ipv6"
+                    }
                     Some(libc::EACCES | libc::EPERM) => "permission_denied",
                     _ => "probe_unavailable",
                 });
@@ -175,7 +192,11 @@ pub(super) async fn trace(ip: IpAddr) -> Trace {
         let known = super::classify::classify(&t.hops, ip, t.reached).0 != "unknown";
         (known, t.reached, t.hops.iter().flatten().count())
     };
-    if evidence(&echo) > evidence(&udp) { echo } else { udp }
+    if evidence(&echo) > evidence(&udp) {
+        echo
+    } else {
+        udp
+    }
 }
 
 #[cfg(test)]

@@ -28,14 +28,14 @@ fn backbone(ip: IpAddr) -> Option<Backbone> {
             // 202.97.128/17 belongs to the Unicom Shanxi, Liaoning and Heilongjiang provincial networks.
             // https://bgp.he.net/net/202.97.128.0/19 and https://bgp.he.net/net/202.97.192.0/18
             [202, 97, 0..=127, _] => Some(ChinaNet),
-            [69, 194, 163 | 165 | 166 | 171..=173 | 175, _]
-            | [203, 12, 200..=205, _]
-            | [203, 33, 10, _] => Some(Ctg),
+            [69, 194, 163 | 171..=173 | 175, _] | [203, 12, 200..=205, _] | [203, 33, 10, _] => Some(Ctg),
             [218, 105, ..] | [210, 51, ..] => Some(Unicom9929),
             [219, 158, ..] => Some(Unicom4837),
-            // AS58453 and AS58807 originate opposite halves of 223.120/16.
-            [223, 120, 128.., _] | [223, 118, 32, _] | [223, 119, 8..=15 | 26..=31, _] => Some(Cmin2),
-            [223, 120, ..] => Some(Cmi),
+            // RIPE RIS: AS58807 originates 223.119.26/23 and .28/23; AS58453 originates .30/24 and .31/24.
+            // https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS58807
+            // https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS58453
+            [223, 120, 128..=255, _] | [223, 118, 32, _] | [223, 119, 8..=15 | 26..=29, _] => Some(Cmin2),
+            [223, 120, ..] | [223, 119, 30..=31, _] => Some(Cmi),
             _ => None,
         },
         IpAddr::V6(v6) => match v6.segments() {
@@ -46,7 +46,7 @@ fn backbone(ip: IpAddr) -> Option<Backbone> {
             [0x2400, 0x9380, 0xa028, ..] | [0x240e, 0x97d, 0x8000, ..] => Some(Ctg),
             [0x2408, 0x8120, 1 | 2 | 0x7000..=0x7fff, ..] => Some(Unicom9929),
             [0x2408, 0x8000, 2 | 0xda01, ..] => Some(Unicom4837),
-            [0x2402, 0x4f00, 0xf000.., ..] => Some(Cmin2),
+            [0x2402, 0x4f00, 0xf000..=0xffff, ..] => Some(Cmin2),
             [0x2402, 0x4f00, ..] => Some(Cmi),
             _ => None,
         },
@@ -70,10 +70,13 @@ pub(super) fn classify(hops: &[Option<IpAddr>], destination: IpAddr, reached: bo
             }
             continue;
         }
-        // A provincial interface only identifies an operator. Keep that weaker evidence for
-        // paths with no identifiable backbone interface (including domestic Mobile access).
+        // Use operator allocations only when there is no identifiable backbone interface.
         access = access.or(match ip {
-            IpAddr::V4(v4) if matches!(v4.octets(), [202, 97, 128.., _]) => Some("4837"),
+            IpAddr::V4(v4) if matches!(v4.octets(), [202, 97, 128..=255, _]) => Some("4837"),
+            // CTGI-HK allocations; the AS23764 announcement is historical.
+            // https://rdap.apnic.net/ip/69.194.166.1
+            // https://stat.ripe.net/data/routing-history/data.json?resource=69.194.165.0/24
+            IpAddr::V4(v4) if matches!(v4.octets(), [69, 194, 165 | 166, _]) => Some("CTG"),
             IpAddr::V6(v6) => match v6.segments() {
                 [0x240e, 0x0000..=0x3fff, ..] => Some("163"),
                 [0x2408, 0x8000..=0x8fff, ..] => Some("4837"),
@@ -120,11 +123,14 @@ mod tests {
             ("202.97.192.10", true, ("4837", true)),
             ("202.97.1.1", false, ("163", true)),
             ("69.194.172.1", true, ("CTG", false)),
+            ("69.194.165.1", true, ("CTG", true)),
             ("218.105.1.1 210.51.1.1 219.158.1.1", true, ("9929", false)),
             ("219.158.1.2", true, ("4837", false)),
             ("223.120.127.255", true, ("CMI", false)),
             ("223.120.0.1 223.120.128.0", true, ("CMIN2", false)),
             ("223.119.26.1", true, ("CMIN2", false)),
+            ("223.119.29.255", true, ("CMIN2", false)),
+            ("223.119.30.0", true, ("CMI", false)),
             ("2402:4f00:f000::1", true, ("CMIN2", false)),
             ("2402:4f00:2000::1", true, ("CMI", false)),
             ("2408:8120:1::1", true, ("9929", false)),
