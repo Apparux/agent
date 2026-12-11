@@ -28,7 +28,9 @@ fn backbone(ip: IpAddr) -> Option<Backbone> {
             // 202.97.128/17 belongs to the Unicom Shanxi, Liaoning and Heilongjiang provincial networks.
             // https://bgp.he.net/net/202.97.128.0/19 and https://bgp.he.net/net/202.97.192.0/18
             [202, 97, 0..=127, _] => Some(ChinaNet),
-            [69, 194, 163 | 171..=173 | 175, _] | [203, 12, 200..=205, _] | [203, 33, 10, _] => Some(Ctg),
+            [69, 194, 163 | 165 | 166 | 171..=173 | 175, _] | [203, 12, 200..=205, _] | [203, 33, 10, _] => {
+                Some(Ctg)
+            }
             [218, 105, ..] | [210, 51, ..] => Some(Unicom9929),
             [219, 158, ..] => Some(Unicom4837),
             // RIPE RIS: AS58807 originates 223.119.26/23 and .28/23; AS58453 originates .30/24 and .31/24.
@@ -62,6 +64,13 @@ pub(super) fn classify(hops: &[Option<IpAddr>], destination: IpAddr, reached: bo
     let mut cn2_interfaces = std::collections::HashSet::new();
     for &ip in hops.iter().flatten().filter(|ip| **ip != destination) {
         if let Some(net) = backbone(ip) {
+            // CTGI-HK allocations with only a historical AS23764 announcement are weaker evidence.
+            // https://rdap.apnic.net/ip/69.194.166.1
+            // https://stat.ripe.net/data/routing-history/data.json?resource=69.194.165.0/24
+            if matches!(ip, IpAddr::V4(v4) if matches!(v4.octets(), [69, 194, 165 | 166, _])) {
+                access.get_or_insert("CTG");
+                continue;
+            }
             if net == Cn2 {
                 cn2_interfaces.insert(ip);
             }
@@ -73,10 +82,6 @@ pub(super) fn classify(hops: &[Option<IpAddr>], destination: IpAddr, reached: bo
         // Use operator allocations only when there is no identifiable backbone interface.
         access = access.or(match ip {
             IpAddr::V4(v4) if matches!(v4.octets(), [202, 97, 128..=255, _]) => Some("4837"),
-            // CTGI-HK allocations; the AS23764 announcement is historical.
-            // https://rdap.apnic.net/ip/69.194.166.1
-            // https://stat.ripe.net/data/routing-history/data.json?resource=69.194.165.0/24
-            IpAddr::V4(v4) if matches!(v4.octets(), [69, 194, 165 | 166, _]) => Some("CTG"),
             IpAddr::V6(v6) => match v6.segments() {
                 [0x240e, 0x0000..=0x3fff, ..] => Some("163"),
                 [0x2408, 0x8000..=0x8fff, ..] => Some("4837"),
