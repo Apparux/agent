@@ -1,6 +1,7 @@
 //! monitor-agent: reports one Linux host to a monitor hub over WebSocket.
 
 mod collect;
+mod route;
 
 use std::time::Duration;
 
@@ -406,6 +407,7 @@ async fn session(
 
     let (result_tx, mut result_rx) = mpsc::channel::<Message>(64);
     let mut ping_tasks: Vec<(PingTask, tokio::task::JoinHandle<()>)> = Vec::new();
+    let mut routes = route::Schedule::default();
     let mut sticky = Sticky::default();
     // The baseline is taken a second before the first report, which then
     // measures CPU and network over that second rather than over nothing --
@@ -446,6 +448,9 @@ async fn session(
             Some(msg) = result_rx.recv() => {
                 if let Err(e) = send(&mut ws, msg, remaining(last_frame)).await { break Err(e); }
             }
+            report = routes.next(!facts.ipv6.is_empty()) => {
+                if let Err(e) = send(&mut ws, notify("route.result", report), remaining(last_frame)).await { break Err(e); }
+            }
             incoming = ws.next() => {
                 // Any frame proves the path alive, including the hub's
                 // heartbeat ping -- the only one on an otherwise idle link.
@@ -453,14 +458,24 @@ async fn session(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(rpc) = serde_json::from_str::<Rpc>(&text) {
-                            if rpc.method == "ping.tasks" {
-                                if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
-                                    respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
+                            match rpc.method.as_str() {
+                                "ping.tasks" => {
+                                    if let Ok(tasks) = serde_json::from_value::<Vec<PingTask>>(rpc.params) {
+                                        respawn_ping_tasks(&mut ping_tasks, tasks, &result_tx);
+                                    }
                                 }
-                            } else if rpc.method == "capabilities" {
-                                if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
-                                    sticky = Sticky::new(caps.sticky);
+                                "capabilities" => {
+                                    if let Ok(caps) = serde_json::from_value::<Capabilities>(rpc.params) {
+                                        sticky = Sticky::new(caps.sticky);
+                                    }
                                 }
+                                "route.targets" => {
+                                    if let Err(e) = routes.configure(rpc.params) {
+                                        eprintln!("route.targets: {e}");
+                                    }
+                                }
+                                "route.run" => routes.run(&rpc.params),
+                                _ => {}
                             }
                         }
                     }
