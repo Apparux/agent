@@ -68,7 +68,7 @@ jobs:
           # The hub's `AGENT_SIGNING_KEY` (src/main.rs in the hub repository).
           PUBLIC_KEY: |
             -----BEGIN PUBLIC KEY-----
-            MCowBQYDK2VwAyEAmnxeKfh5WgpyEj7h8GqTQfKVNNvChbmrvuagBtxl7u8=
+            MCowBQYDK2VwAyEAUGVqo0O8jLQGOv6eGKCoNN2S1H7HGOCDZf76JPgeblU=
             -----END PUBLIC KEY-----
       # A manual dispatch builds and signs the binaries; only a tag publishes,
       # so the path can be exercised without cutting a release. gh ships on the
