@@ -20,7 +20,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 # Without this the agent panics on its first wss:// connection.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 rand = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -40,6 +40,10 @@ tokio = { version = "1", features = ["test-util"] }
 unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
+
+[lints.cargo]
+# A dependency nothing uses still costs compile time and audit surface.
+unused_dependencies = "deny"
 
 [profile.release]
 codegen-units = 1

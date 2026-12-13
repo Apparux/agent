@@ -38,9 +38,8 @@ jobs:
           [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$REV" >> "$GITHUB_OUTPUT"
           echo "agent $GITHUB_SHA / monitor $REV" >> "$GITHUB_STEP_SUMMARY"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
