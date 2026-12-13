@@ -1,0 +1,267 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Weekly Monday 02:15 UTC (10:15 CST), staggered after monitor (02:00 UTC).
+    - cron: "15 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Sync from monitor-probe/agent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          HAS_PAT: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+          UPSTREAM_REPO: monitor-probe/agent
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
+          SYNC_BRANCH: sync/upstream-main
+          SENSITIVE_REGEX: '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/|src/main\.rs|src/route)'
+          ISSUE_TITLE: "[Upstream Sync] Manual sync required (monitor-probe/agent)"
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          close_stale_issues() {
+            local reason="$1"
+            local nums
+            nums=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$ISSUE_TITLE" '.[] | select(.title == $title) | .number' || true)
+            if [[ -n "$nums" ]]; then
+              while IFS= read -r num; do
+                [[ -z "$num" ]] && continue
+                gh issue close "$num" --repo "$GITHUB_REPOSITORY" --comment "$reason" || true
+              done <<< "$nums"
+            fi
+          }
+
+          upsert_sync_issue() {
+            local body_file="$1"
+            local upstream_sha="$2"
+            local existing_num existing_body
+            existing_num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+              --json number,title \
+              | jq -r --arg title "$ISSUE_TITLE" '[.[] | select(.title == $title) | .number][0] // empty' || true)
+            if [[ -n "$existing_num" ]]; then
+              existing_body=$(gh issue view "$existing_num" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' || true)
+              gh issue edit "$existing_num" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+              if ! grep -Fq "<!-- upstream-sha:${upstream_sha} -->" <<< "$existing_body"; then
+                gh issue comment "$existing_num" --repo "$GITHUB_REPOSITORY" \
+                  --body "Updated for upstream commit \`${upstream_sha:0:7}\`. See run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              fi
+              printf 'Updated open issue #%s\n' "$existing_num"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body-file "$body_file"
+            fi
+          }
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          # Never fetch or push upstream tags; v* tags trigger release.yml.
+          git fetch --no-tags upstream "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+          git fetch --no-tags origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+          git fetch --no-tags origin "+refs/heads/${SYNC_BRANCH}:refs/remotes/origin/${SYNC_BRANCH}" 2>/dev/null || true
+
+          UPSTREAM_SHA=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          UPSTREAM_SHORT="${UPSTREAM_SHA:0:7}"
+          BEHIND_COUNT=$(git rev-list --count "origin/${TARGET_BRANCH}..upstream/${UPSTREAM_BRANCH}")
+
+          if [[ "$BEHIND_COUNT" -eq 0 ]]; then
+            {
+              printf '### Upstream Sync (`%s`)\n\n' "$UPSTREAM_REPO"
+              printf 'Already up to date with `%s@%s` (`%s`).\n' "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$UPSTREAM_SHORT"
+            } >> "$GITHUB_STEP_SUMMARY"
+            close_stale_issues "Closing automatically: \`${TARGET_BRANCH}\` is now up to date with \`${UPSTREAM_REPO}@${UPSTREAM_SHORT}\`."
+            exit 0
+          fi
+
+          UPSTREAM_LOG=$(git log --oneline -n 50 "origin/${TARGET_BRANCH}..upstream/${UPSTREAM_BRANCH}")
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          git checkout -B "$SYNC_BRANCH" "origin/${TARGET_BRANCH}"
+
+          set +e
+          git merge --no-ff --no-edit \
+            -m "chore(sync): merge ${UPSTREAM_REPO}@${UPSTREAM_SHORT} into ${TARGET_BRANCH}" \
+            "upstream/${UPSTREAM_BRANCH}"
+          MERGE_RC=$?
+          set -e
+
+          if [[ "$MERGE_RC" -ne 0 ]]; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U | sort || true)
+            git merge --abort 2>/dev/null || true
+
+            ISSUE_BODY=$(mktemp "${RUNNER_TEMP}/sync-conflict.XXXXXX.md")
+            {
+              printf '<!-- upstream-sha:%s -->\n' "$UPSTREAM_SHA"
+              printf '## Weekly Upstream Sync Conflict\n\n'
+              printf 'Automatic merge from `%s@%s` (`%s`, **%s** commit(s) behind) into `%s` hit merge conflicts and was aborted safely (`%s` was not modified).\n\n' \
+                "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$UPSTREAM_SHORT" "$BEHIND_COUNT" "$TARGET_BRANCH" "$TARGET_BRANCH"
+              printf '### Conflicting Files\n'
+              if [[ -n "$CONFLICTS" ]]; then
+                while IFS= read -r f; do
+                  [[ -z "$f" ]] && continue
+                  printf -- '- `%s`\n' "$f"
+                done <<< "$CONFLICTS"
+              else
+                printf -- '- _(none listed; see workflow run logs)_\n'
+              fi
+              printf '\n### Upstream Commits (`%s`)\n```\n%s\n```\n' "$BEHIND_COUNT" "$UPSTREAM_LOG"
+              printf '\n### Resolve Locally\n```bash\n'
+              printf 'git fetch --no-tags upstream %s\n' "$UPSTREAM_BRANCH"
+              printf 'git checkout %s && git pull origin %s\n' "$TARGET_BRANCH" "$TARGET_BRANCH"
+              printf 'git merge --no-ff upstream/%s\n' "$UPSTREAM_BRANCH"
+              printf '# Resolve conflicts (preserve fork Cargo.toml version/repo, release.yml PUBLIC_KEY, ci.yml E2E, src/route*)\n'
+              printf 'git commit && git push origin %s\n' "$TARGET_BRANCH"
+              printf '```\n\nWorkflow run: %s\n' "$RUN_URL"
+            } > "$ISSUE_BODY"
+
+            cat "$ISSUE_BODY" >> "$GITHUB_STEP_SUMMARY"
+            upsert_sync_issue "$ISSUE_BODY" "$UPSTREAM_SHA"
+            exit 1
+          fi
+
+          UPSTREAM_WORKFLOW_FILES=$(git log --no-renames --name-only --pretty=format: \
+            "origin/${TARGET_BRANCH}..upstream/${UPSTREAM_BRANCH}" -- .github/workflows/ \
+            | sed '/^$/d' | sort -u || true)
+          WORKFLOW_DIFF_STAT=$(git diff --no-renames --stat "origin/${TARGET_BRANCH}..HEAD" -- .github/workflows/ || true)
+
+          if [[ "$HAS_PAT" != "true" && -n "$UPSTREAM_WORKFLOW_FILES" ]]; then
+            ISSUE_BODY=$(mktemp "${RUNNER_TEMP}/sync-wf-perm.XXXXXX.md")
+            {
+              printf '<!-- upstream-sha:%s -->\n' "$UPSTREAM_SHA"
+              printf '## Weekly Upstream Sync Requires Workflow Permission\n\n'
+              printf 'Upstream `%s@%s` (`%s`, **%s** commit(s)) merged cleanly, but upstream commits touch `.github/workflows/*`.\n' \
+                "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$UPSTREAM_SHORT" "$BEHIND_COUNT"
+              printf 'Because `UPSTREAM_SYNC_TOKEN` is not configured, `GITHUB_TOKEN` cannot push commits touching workflow files (and reverting workflows inside a merge commit would silently drop upstream CI updates).\n\n'
+              printf '### Touched Workflow Files\n'
+              while IFS= read -r wf; do
+                [[ -z "$wf" ]] && continue
+                printf -- '- `%s`\n' "$wf"
+              done <<< "$UPSTREAM_WORKFLOW_FILES"
+              if [[ -n "$WORKFLOW_DIFF_STAT" ]]; then
+                printf '\n### Workflow Diff Summary\n```\n%s\n```\n' "$WORKFLOW_DIFF_STAT"
+              fi
+              printf '\n### Upstream Commits (`%s`)\n```\n%s\n```\n' "$BEHIND_COUNT" "$UPSTREAM_LOG"
+              printf '\n### Permanent Fix\nAdd repository secret `UPSTREAM_SYNC_TOKEN` (Fine-Grained PAT scoped to this repo with `Contents`, `Pull requests`, and `Workflows` read/write).\n\n'
+              printf '### Or Merge Locally Now\n```bash\ngit fetch --no-tags upstream %s && git checkout %s && git pull origin %s && git merge --no-ff upstream/%s && git push origin %s\n```\n\nWorkflow run: %s\n' \
+                "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$TARGET_BRANCH" "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$RUN_URL"
+            } > "$ISSUE_BODY"
+
+            cat "$ISSUE_BODY" >> "$GITHUB_STEP_SUMMARY"
+            upsert_sync_issue "$ISSUE_BODY" "$UPSTREAM_SHA"
+            exit 1
+          fi
+
+          CHANGED_FILES=$(git diff --no-renames --name-only "origin/${TARGET_BRANCH}..HEAD" || true)
+
+          EXISTING_PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" \
+            --state open --json number --jq '.[0].number // empty' || true)
+
+          if [[ -n "$EXISTING_PR" ]] && git rev-parse --verify "refs/remotes/origin/${SYNC_BRANCH}" >/dev/null 2>&1; then
+            if git diff --quiet "origin/${SYNC_BRANCH}" HEAD \
+              && git merge-base --is-ancestor "origin/${TARGET_BRANCH}" "origin/${SYNC_BRANCH}" \
+              && git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" "origin/${SYNC_BRANCH}"; then
+              {
+                printf '### Upstream Sync (`%s`)\n\n' "$UPSTREAM_REPO"
+                printf 'Open PR #%s on `%s` is already up to date with `%s@%s`.\n' \
+                  "$EXISTING_PR" "$SYNC_BRANCH" "$UPSTREAM_REPO" "$UPSTREAM_SHORT"
+              } >> "$GITHUB_STEP_SUMMARY"
+              close_stale_issues "Closing automatically: clean sync PR #${EXISTING_PR} is open for \`${UPSTREAM_REPO}@${UPSTREAM_SHORT}\`."
+              exit 0
+            fi
+          fi
+
+          set +e
+          PUSH_OUT=$(git push --force origin "HEAD:refs/heads/${SYNC_BRANCH}" 2>&1)
+          PUSH_RC=$?
+          set -e
+
+          if [[ "$PUSH_RC" -ne 0 ]]; then
+            printf '%s\n' "$PUSH_OUT" >&2
+            if [[ "$HAS_PAT" != "true" ]] && grep -Eiq 'workflow|refusing to allow' <<< "$PUSH_OUT"; then
+              ISSUE_BODY=$(mktemp "${RUNNER_TEMP}/sync-push-wf.XXXXXX.md")
+              {
+                printf '<!-- upstream-sha:%s -->\n' "$UPSTREAM_SHA"
+                printf '## Weekly Upstream Sync Blocked by GitHub Workflow Permission\n\n'
+                printf 'Upstream `%s@%s` (`%s`, **%s** commit(s)) merged cleanly, but pushing `%s` with `GITHUB_TOKEN` was rejected because upstream commits touch `.github/workflows/*`.\n\n' \
+                  "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$UPSTREAM_SHORT" "$BEHIND_COUNT" "$SYNC_BRANCH"
+                printf '### Push Output\n```\n%s\n```\n' "$PUSH_OUT"
+                if [[ -n "$WORKFLOW_DIFF_STAT" ]]; then
+                  printf '\n### Upstream Workflow Changes\n```\n%s\n```\n' "$WORKFLOW_DIFF_STAT"
+                fi
+                printf '\n### Upstream Commits\n```\n%s\n```\n' "$UPSTREAM_LOG"
+                printf '\n### Permanent Fix\nAdd repository secret `UPSTREAM_SYNC_TOKEN` (Fine-Grained PAT with `Contents`, `Pull requests`, `Workflows` read/write).\n\n'
+                printf '### Or Merge Locally Now\n```bash\ngit fetch --no-tags upstream %s && git checkout %s && git pull origin %s && git merge --no-ff upstream/%s && git push origin %s\n```\n\nWorkflow run: %s\n' \
+                  "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$TARGET_BRANCH" "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$RUN_URL"
+              } > "$ISSUE_BODY"
+
+              cat "$ISSUE_BODY" >> "$GITHUB_STEP_SUMMARY"
+              upsert_sync_issue "$ISSUE_BODY" "$UPSTREAM_SHA"
+            fi
+            exit "$PUSH_RC"
+          fi
+
+          SENSITIVE_HITS=$(printf '%s\n' "$CHANGED_FILES" | grep -E "$SENSITIVE_REGEX" || true)
+          PR_TITLE="chore(sync): merge ${UPSTREAM_REPO}@${UPSTREAM_SHORT} into ${TARGET_BRANCH}"
+          PR_BODY=$(mktemp "${RUNNER_TEMP}/sync-pr.XXXXXX.md")
+          {
+            printf '<!-- upstream-sha:%s -->\n' "$UPSTREAM_SHA"
+            printf '## Weekly Upstream Sync\n\n'
+            printf 'Merges **%s** commit(s) from `%s@%s` (`%s`) into `%s`.\n\n' \
+              "$BEHIND_COUNT" "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$UPSTREAM_SHORT" "$TARGET_BRANCH"
+            if [[ "$HAS_PAT" != "true" ]]; then
+              printf '> [!NOTE]\n'
+              printf '> Created with `GITHUB_TOKEN`, which does not automatically trigger `ci.yml`. Close & reopen the PR, push a commit, or configure `UPSTREAM_SYNC_TOKEN` to run CI automatically.\n\n'
+            fi
+            if [[ -n "$SENSITIVE_HITS" ]]; then
+              printf '> [!CAUTION]\n'
+              printf '> Fork-sensitive files changed in this merge — double-check fork version/repo URLs, custom Ed25519 `PUBLIC_KEY` in `release.yml`, and route-probe code before merging:\n'
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                printf -- '> - `%s`\n' "$f"
+              done <<< "$SENSITIVE_HITS"
+              printf '\n'
+            fi
+            printf '### Upstream Commits\n```\n%s\n```\n\n' "$UPSTREAM_LOG"
+            printf '_Merging this PR updates `%s` only and does not create a release tag._\n' "$TARGET_BRANCH"
+            printf 'Workflow run: %s\n' "$RUN_URL"
+          } > "$PR_BODY"
+
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" --repo "$GITHUB_REPOSITORY" --title "$PR_TITLE" --body-file "$PR_BODY"
+            PR_REF="#${EXISTING_PR}"
+          else
+            PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" \
+              --title "$PR_TITLE" --body-file "$PR_BODY")
+            PR_REF="$PR_URL"
+          fi
+
+          close_stale_issues "Closing automatically: clean sync PR (${PR_REF}) is ready for \`${UPSTREAM_REPO}@${UPSTREAM_SHORT}\`."
+
+          {
+            printf '### Upstream Sync (`%s`)\n\n' "$UPSTREAM_REPO"
+            printf 'Cleanly merged **%s** upstream commit(s) into `%s` -> %s.\n' "$BEHIND_COUNT" "$SYNC_BRANCH" "$PR_REF"
+          } >> "$GITHUB_STEP_SUMMARY"
