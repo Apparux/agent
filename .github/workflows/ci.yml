@@ -1,6 +1,12 @@
 name: ci
 
 on:
+  workflow_dispatch:
+    inputs:
+      hub_sha:
+        description: "Exact Apparux/monitor commit to verify"
+        required: true
+        type: string
   push:
     branches: [main]
     # Prose changes nothing a compiler or linter can check.
@@ -21,6 +27,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Pin the route hub for this run
+        id: pair
+        env:
+          REV: ${{ inputs.hub_sha || vars.ROUTE_HUB_REV }}
+        run: |
+          if [[ -z "$REV" ]]; then
+            REV=$(git ls-remote https://github.com/Apparux/monitor.git HEAD | cut -f1)
+          fi
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+          echo "agent $GITHUB_SHA / monitor $REV" >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -41,3 +58,27 @@ jobs:
           curl -fsSL -o monitor-hub https://github.com/monitor-probe/monitor/releases/latest/download/monitor-hub-x86_64-unknown-linux-musl
           chmod +x monitor-hub
       - run: hub/scripts/e2e.sh ./monitor-hub target/debug/monitor-agent
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Apparux/monitor
+          ref: ${{ steps.pair.outputs.sha }}
+          path: fork-hub
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci && npm run build
+        working-directory: fork-hub/web-admin
+      - run: cargo build --locked --manifest-path fork-hub/Cargo.toml
+      - run: grep -q old-hub fork-hub/scripts/e2e.sh
+      - run: ROUTE_E2E=1 fork-hub/scripts/e2e.sh fork-hub/target/debug/monitor-hub target/debug/monitor-agent
+
+      - uses: actions/checkout@v7
+        with:
+          repository: Apparux/monitor
+          ref: 6363a7e4d248def5200889428586e990b7b8bc62
+          path: legacy-hub
+      - run: npm ci && npm run build
+        working-directory: legacy-hub/web-admin
+      - run: cargo build --locked --manifest-path legacy-hub/Cargo.toml
+      - run: ROUTE_E2E=old-hub fork-hub/scripts/e2e.sh legacy-hub/target/debug/monitor-hub target/debug/monitor-agent

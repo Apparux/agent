@@ -54,9 +54,20 @@ fn backbone(ip: IpAddr) -> Option<Backbone> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Evidence {
+    Unknown,
+    Access,
+    Backbone,
+}
+
 /// The destination's access network says nothing about which international transit carried a packet.
 /// A missing TTL can hide a 163 handoff even in an otherwise convincing sequence of CN2 routers.
-pub(super) fn classify(hops: &[Option<IpAddr>], destination: IpAddr, reached: bool) -> (&'static str, bool) {
+pub(super) fn classify(
+    hops: &[Option<IpAddr>],
+    destination: IpAddr,
+    reached: bool,
+) -> (&'static str, bool, Evidence) {
     use Backbone::*;
     let mut observed = Vec::new();
     let mut access = None;
@@ -97,21 +108,24 @@ pub(super) fn classify(hops: &[Option<IpAddr>], destination: IpAddr, reached: bo
     // Ordinary domestic handoffs can follow premium transit. Where premium networks themselves
     // disagree, report the first one traversed and flag the ambiguous path.
     let mut transit = observed.iter().filter(|net| !matches!(net, ChinaNet | Unicom4837 | Cmi));
-    let first = transit.next().or(observed.first());
-    let conflict = transit.next().is_some();
-    if observed.contains(&Cn2) && observed.contains(&ChinaNet) {
-        return ("CN2 GT", conflict);
-    }
-    match first {
-        Some(Cn2) => ("CN2 GIA", conflict || !reached || hops.contains(&None) || cn2_interfaces.len() < 2),
-        Some(ChinaNet) => ("163", conflict),
-        Some(Ctg) => ("CTG", conflict),
-        Some(Unicom9929) => ("9929", conflict),
-        Some(Unicom4837) => ("4837", conflict),
-        Some(Cmin2) => ("CMIN2", conflict),
-        Some(Cmi) => ("CMI", conflict),
-        None => access.map_or(("unknown", false), |label| (label, true)),
-    }
+    let premium = transit.next();
+    let conflict = transit.next().is_some() || (premium.is_none() && observed.len() > 1);
+    let incomplete = conflict || !reached || hops.contains(&None);
+    let label = match premium.or(observed.first()) {
+        Some(Cn2) if observed.contains(&ChinaNet) => "CN2 GT",
+        Some(Cn2) => return ("CN2 GIA", incomplete || cn2_interfaces.len() < 2, Evidence::Backbone),
+        Some(ChinaNet) => "163",
+        Some(Ctg) => "CTG",
+        Some(Unicom9929) => "9929",
+        Some(Unicom4837) => "4837",
+        Some(Cmin2) => "CMIN2",
+        Some(Cmi) => "CMI",
+        None => {
+            return access
+                .map_or(("unknown", false, Evidence::Unknown), |label| (label, true, Evidence::Access))
+        }
+    };
+    (label, incomplete, Evidence::Backbone)
 }
 
 #[cfg(test)]
@@ -128,7 +142,8 @@ mod tests {
             Some("221.183.92.205".parse().unwrap()),
             Some(destination),
         ];
-        assert_eq!(classify(&hops, destination, true), ("CMI", false));
+        let (label, inferred, _) = classify(&hops, destination, true);
+        assert_eq!((label, inferred), ("CMI", true));
     }
 
     #[test]
@@ -140,21 +155,23 @@ mod tests {
             ("59.43.1.2 * 59.43.2.3", true, ("CN2 GIA", true)),
             ("59.43.1.2 59.43.2.3", false, ("CN2 GIA", true)),
             ("59.43.1.2 59.43.2.3 210.51.1.1", true, ("CN2 GIA", true)),
-            ("* 202.97.2.1 59.43.1.2", false, ("CN2 GT", false)),
+            ("* 202.97.2.1 59.43.1.2", false, ("CN2 GT", true)),
             ("202.97.2.1 59.43.1.2 210.51.1.1", true, ("CN2 GT", true)),
+            ("210.51.1.1 202.97.2.1 59.43.1.2", true, ("9929", true)),
+            ("219.158.1.2 202.97.2.1", true, ("4837", true)),
             ("202.97.138.10 59.43.1.2", true, ("CN2 GIA", true)),
             ("202.97.192.10", true, ("4837", true)),
-            ("* 202.97.1.1", false, ("163", false)),
-            ("* 69.194.172.1", false, ("CTG", false)),
+            ("* 202.97.1.1", false, ("163", true)),
+            ("* 69.194.172.1", false, ("CTG", true)),
             ("69.194.165.1", true, ("CTG", true)),
-            ("* 218.105.1.1 210.51.1.1 219.158.1.1", false, ("9929", false)),
+            ("* 218.105.1.1 210.51.1.1 219.158.1.1", false, ("9929", true)),
             ("218.105.1.1 223.120.128.0", true, ("9929", true)),
-            ("* 219.158.1.2", false, ("4837", false)),
-            ("* 223.118.18.158", false, ("CMI", false)),
+            ("* 219.158.1.2", false, ("4837", true)),
+            ("* 223.118.18.158", false, ("CMI", true)),
             ("221.183.92.205", true, ("CMI", true)),
             ("223.118.32.1", true, ("CMIN2", false)),
             ("223.120.127.255", true, ("CMI", false)),
-            ("* 223.120.0.1 223.120.128.0", false, ("CMIN2", false)),
+            ("* 223.120.0.1 223.120.128.0", false, ("CMIN2", true)),
             ("223.119.26.1", true, ("CMIN2", false)),
             ("223.119.29.255", true, ("CMIN2", false)),
             ("223.119.30.0", true, ("CMIN2", false)),
@@ -177,7 +194,8 @@ mod tests {
         ] {
             let hops: Vec<_> =
                 trace.split_whitespace().map(|ip| (ip != "*").then(|| ip.parse().unwrap())).collect();
-            assert_eq!(classify(&hops, dest, reached), expected, "{trace}");
+            let (label, inferred, _) = classify(&hops, dest, reached);
+            assert_eq!((label, inferred), expected, "{trace}");
         }
     }
 }

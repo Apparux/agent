@@ -162,11 +162,8 @@ async fn walk(ip: IpAddr, echo: bool, deadline: Instant) -> Trace {
             }
             Ok(Err(e)) => {
                 trace.error = Some(match e.raw_os_error() {
-                    Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL | libc::ENETUNREACH)
-                        if ip.is_ipv6() && trace.hops.is_empty() =>
-                    {
-                        "no_ipv6"
-                    }
+                    Some(libc::EAFNOSUPPORT) if ip.is_ipv6() && trace.hops.is_empty() => "no_ipv6",
+                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL) => "unreachable",
                     Some(libc::EACCES | libc::EPERM) => "permission_denied",
                     _ => "probe_unavailable",
                 });
@@ -179,29 +176,110 @@ async fn walk(ip: IpAddr, echo: bool, deadline: Instant) -> Trace {
     trace
 }
 
-pub(super) async fn trace(ip: IpAddr) -> Trace {
-    let deadline = Instant::now() + ROUND_LIMIT;
-    let udp = walk(ip, false, deadline).await;
-    if udp.reached || udp.error == Some("no_ipv6") {
-        return udp;
-    }
-    let echo = walk(ip, true, deadline).await;
-    // Keep one actual path. A firewall may return the echo response but hide the transit hops
-    // that UDP discovered, or pass ICMP through a completely different set of routers.
-    let evidence = |t: &Trace| {
-        let known = super::classify::classify(&t.hops, ip, t.reached).0 != "unknown";
-        (known, t.reached, t.hops.iter().flatten().count())
+fn stronger(left: (IpAddr, Trace), right: (IpAddr, Trace)) -> (IpAddr, Trace) {
+    let rank = |(ip, path): &(IpAddr, Trace)| {
+        let (label, _, evidence) = super::classify::classify(&path.hops, *ip, path.reached);
+        ((evidence, path.reached, path.hops.iter().flatten().count()), label)
     };
-    if evidence(&echo) > evidence(&udp) {
-        echo
-    } else {
-        udp
+    let (a, first) = rank(&left);
+    let (b, second) = rank(&right);
+    let conflict =
+        left.1.conflict || right.1.conflict || (first != second && first != "unknown" && second != "unknown");
+    let (ip, mut path) = if b > a { right } else { left };
+    path.conflict = conflict;
+    (ip, path)
+}
+
+pub(super) async fn trace(candidates: &[IpAddr]) -> (IpAddr, Trace) {
+    let deadline = Instant::now() + ROUND_LIMIT;
+    let mut best = None;
+    for (i, &ip) in candidates.iter().enumerate() {
+        let now = Instant::now();
+        let budget = deadline.saturating_duration_since(now) / (candidates.len() - i) as u32;
+        let udp = walk(ip, false, now + budget / 2).await;
+        if udp.error == Some("no_ipv6") {
+            return (ip, udp);
+        }
+        let attempt = match udp.reached || (udp.hops.is_empty() && udp.error == Some("unreachable")) {
+            true => (ip, udp),
+            false => stronger((ip, udp), (ip, walk(ip, true, now + budget).await)),
+        };
+        let reached = attempt.1.reached;
+        best = Some(match best {
+            Some(previous) => stronger(previous, attempt),
+            None => attempt,
+        });
+        if reached || Instant::now() >= deadline {
+            break;
+        }
     }
+    best.expect("probe supplies at least one same-family address")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_only_echo_cannot_replace_a_backbone() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let backbone = "223.120.128.1".parse().unwrap();
+        let udp = Trace { hops: vec![Some(backbone)], ..Trace::default() };
+        let echo = Trace {
+            hops: vec![Some("221.183.92.205".parse().unwrap()), Some(ip)],
+            reached: true,
+            ..Trace::default()
+        };
+        let (_, chosen) = stronger((ip, udp), (ip, echo));
+        assert_eq!(chosen.hops, [Some(backbone)]);
+        assert!(chosen.conflict);
+    }
+
+    #[tokio::test]
+    async fn an_unroutable_first_address_does_not_hide_loopback() {
+        if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            return;
+        }
+        let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let (chosen, path) = trace(&["fe80::1".parse().unwrap(), ip]).await;
+        assert!(path.reached);
+        assert_eq!(chosen, ip);
+    }
+
+    #[tokio::test]
+    async fn silent_hops_release_their_sockets_on_timeout_and_cancellation() {
+        let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let sink = tokio::net::UdpSocket::bind((ip, 33434)).await.unwrap();
+        let path = walk(ip, false, Instant::now() + Duration::from_millis(30)).await;
+        assert_eq!(path.error, Some("timeout"));
+        assert_eq!(path.hops, [None]);
+        let mut packet = [0; 8];
+        let (_, source) = sink.recv_from(&mut packet).await.unwrap();
+        UdpSocket::bind(source).unwrap();
+        for _ in 0..32 {
+            let (_, source) = tokio::select! {
+                _ = hop(ip, 1, false) => panic!("the sink did not reply"),
+                received = sink.recv_from(&mut packet) => received.unwrap(),
+            };
+            UdpSocket::bind(source).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_reaches_the_target_or_reports_missing_permission() {
+        for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            if ip.is_ipv6() && UdpSocket::bind((ip, 0)).is_err() {
+                continue;
+            }
+            let path = walk(ip, true, Instant::now() + Duration::from_secs(2)).await;
+            if path.error == Some("permission_denied") {
+                assert!(path.hops.is_empty());
+                continue;
+            }
+            assert!(path.reached, "{ip}: {:?}", path.error);
+            assert_eq!(path.hops, [Some(ip)]);
+        }
+    }
 
     #[tokio::test]
     async fn closed_loopback_udp_ports_return_the_offender_in_one_hop() {

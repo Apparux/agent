@@ -20,9 +20,15 @@ enum Carrier {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Family {
+pub(super) enum Family {
     V4,
     V6,
+}
+
+impl Family {
+    pub(super) fn matches(self, ip: IpAddr) -> bool {
+        ip.is_ipv6() == (self == Self::V6) && ip == ip.to_canonical()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -34,6 +40,7 @@ struct Target {
 
 #[derive(Deserialize)]
 struct Targets {
+    generation: Option<u64>,
     interval_secs: u32,
     targets: [Target; 6],
 }
@@ -44,6 +51,9 @@ impl Targets {
         let config: Self = serde_json::from_value(params)?;
         anyhow::ensure!(config.interval_secs > 0, "route interval is zero");
         for (i, t) in config.targets.iter().enumerate() {
+            if let Ok(ip) = t.host.parse::<IpAddr>() {
+                anyhow::ensure!(t.family.matches(ip), "route target address family mismatch");
+            }
             anyhow::ensure!(!t.host.is_empty() && t.host.len() <= 254, "invalid route host");
             anyhow::ensure!(
                 !config.targets[..i].iter().any(|p| (p.carrier, p.family) == (t.carrier, t.family)),
@@ -68,10 +78,11 @@ struct Reading {
 struct Trace {
     hops: Vec<Option<IpAddr>>,
     reached: bool,
+    conflict: bool,
     error: Option<&'static str>,
 }
 
-async fn probe(target: Target, has_ipv6: bool) -> Reading {
+async fn probe(target: Target) -> Reading {
     let mut reading = Reading {
         carrier: target.carrier,
         family: target.family,
@@ -84,21 +95,29 @@ async fn probe(target: Target, has_ipv6: bool) -> Reading {
     let resolved =
         tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((target.host.as_str(), 0)))
             .await;
-    let Some(destination) = resolved.ok().and_then(Result::ok).and_then(|mut addrs| {
-        addrs.find(|addr| addr.is_ipv6() == (target.family == Family::V6)).map(|addr| addr.ip())
-    }) else {
-        reading.error = Some(if target.family == Family::V6 && !has_ipv6 { "no_ipv6" } else { "dns_error" });
+    let mut candidates = Vec::new();
+    for addr in resolved.ok().and_then(Result::ok).into_iter().flatten() {
+        if target.family.matches(addr.ip()) && !candidates.contains(&addr.ip()) {
+            candidates.push(addr.ip());
+            if candidates.len() == 3 {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        reading.error = Some("dns_error");
         return reading;
-    };
+    }
     #[cfg(target_os = "linux")]
-    let trace = linux::trace(destination).await;
+    let (destination, trace) = linux::trace(&candidates).await;
     #[cfg(not(target_os = "linux"))]
-    let trace = Trace { error: Some("unsupported_platform"), ..Trace::default() };
+    let (destination, trace) =
+        (candidates[0], Trace { error: Some("unsupported_platform"), ..Trace::default() });
     if trace.hops.iter().any(Option::is_some) {
-        let (label, inferred) = classify::classify(&trace.hops, destination, trace.reached);
+        let (label, inferred, _) = classify::classify(&trace.hops, destination, trace.reached);
         if trace.reached || label != "unknown" {
             reading.route = Some(label);
-            reading.inferred = inferred;
+            reading.inferred = inferred || trace.conflict;
         }
     }
     reading.hops =
@@ -111,28 +130,36 @@ async fn probe(target: Target, has_ipv6: bool) -> Reading {
 pub(super) struct Schedule {
     config: Option<Targets>,
     due: Option<Instant>,
+    request_id: Option<String>,
     running: JoinSet<serde_json::Value>,
 }
 
 impl Schedule {
     pub fn configure(&mut self, params: serde_json::Value) -> anyhow::Result<()> {
+        // A replacement revokes the old targets even if parsing fails. Drop the running batch first.
+        *self = Self::default();
         let config = Targets::parse(params)?;
-        // The hub also reissues the current targets before a manual run to retire the previous batch.
-        self.running = JoinSet::new();
         self.due = Some(Instant::now() + jitter(config.interval_secs.min(30)));
         self.config = Some(config);
         Ok(())
     }
 
     pub fn run(&mut self, params: &serde_json::Value) {
-        if params.as_object().is_some_and(|o| o.is_empty()) && self.config.is_some() {
-            self.running = JoinSet::new();
-            self.due = Some(Instant::now());
+        let (Some(config), Some(run)) = (&self.config, params.as_object()) else { return };
+        if config.generation != params["generation"].as_u64() {
+            return;
         }
+        let request_id = params["request_id"].as_str();
+        if !run.is_empty() && request_id.is_none_or(|id| id.is_empty() || id.len() > 64) {
+            return;
+        }
+        self.request_id = request_id.map(str::to_owned);
+        self.running = JoinSet::new();
+        self.due = Some(Instant::now());
     }
 
     /// Polled alongside metrics. Dropping the session drops the JoinSet and all six sockets.
-    pub async fn next(&mut self, has_ipv6: bool) -> serde_json::Value {
+    pub async fn next(&mut self) -> serde_json::Value {
         loop {
             if let Some(result) = self.running.join_next().await {
                 if let Ok(report) = result {
@@ -147,11 +174,13 @@ impl Schedule {
             let interval = Duration::from_secs(config.interval_secs.into());
             self.due = Some(Instant::now() + interval + jitter((config.interval_secs / 10).min(300)));
             let targets = config.targets.clone();
+            let generation = config.generation;
+            let request_id = self.request_id.take();
             self.running.spawn(async move {
-                let probes: FuturesUnordered<_> = targets.into_iter().map(|t| probe(t, has_ipv6)).collect();
+                let probes: FuturesUnordered<_> = targets.into_iter().map(probe).collect();
                 let results = probes.collect::<Vec<_>>().await;
                 let tested_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                serde_json::json!({"tested_at": tested_at, "results": results})
+                serde_json::json!({"generation":generation,"request_id":request_id,"tested_at": tested_at, "results": results})
             });
         }
     }
@@ -173,7 +202,7 @@ mod tests {
             return;
         }
         let target = Target { carrier: Carrier::Ct, family: Family::V6, host: "::1".into() };
-        let reading = probe(target, false).await;
+        let reading = probe(target).await;
         assert_eq!(reading.hops, ["::1"]);
         assert_eq!(reading.error, None);
     }
@@ -193,17 +222,37 @@ mod tests {
         schedule.running.spawn(std::future::pending());
         schedule.configure(params.clone()).unwrap();
         assert!(schedule.running.is_empty());
+        schedule.run(&json!({"request_id":"old"}));
+        schedule.running.spawn(std::future::pending());
+        let mut mapped = params.clone();
+        mapped["targets"][3]["host"] = json!("::ffff:127.0.0.1");
+        assert!(schedule.configure(mapped).is_err());
+        schedule.run(&json!({}));
+        assert!(schedule.running.is_empty());
+        assert!(schedule.config.is_none() && schedule.due.is_none() && schedule.request_id.is_none());
         let mut duplicate = params.clone();
         duplicate["targets"][1] = params["targets"][0].clone();
         assert!(schedule.configure(duplicate).is_err());
         assert!(schedule.configure(json!({"interval_secs":0,"targets":[]})).is_err());
+        schedule.configure(params.clone()).unwrap();
         schedule.run(&json!({}));
-        let report = tokio::time::timeout(Duration::from_secs(5), schedule.next(false)).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), schedule.next()).await.unwrap();
         assert_eq!(report["results"].as_array().unwrap().len(), 6);
         assert!(report["tested_at"].as_i64().unwrap() > 0);
+        let mut tagged = params;
+        tagged["generation"] = json!(9);
+        schedule.configure(tagged).unwrap();
+        schedule.run(&json!({"generation":8,"request_id":"old"}));
+        assert!(schedule.request_id.is_none());
+        schedule.run(&json!({"generation":9,"request_id":"now"}));
+        schedule.run(&json!({}));
+        let manual = schedule.next().await;
+        assert_eq!(manual["generation"], 9);
+        assert_eq!(manual["request_id"], "now");
+        assert!(schedule.request_id.is_none());
+        assert!(!Family::V6.matches("::ffff:192.0.2.1".parse().unwrap()));
         for item in report["results"].as_array().unwrap() {
-            let error = if item["family"] == "v6" { "no_ipv6" } else { "dns_error" };
-            assert_eq!(item["error"], error);
+            assert_eq!(item["error"], "dns_error");
             assert_eq!((item["route"].clone(), item["inferred"].clone()), (json!(null), json!(false)));
         }
     }

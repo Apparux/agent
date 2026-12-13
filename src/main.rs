@@ -136,6 +136,7 @@ struct Rpc {
 struct PingTask {
     id: i64,
     target: String,
+    family: Option<route::Family>,
     interval: u64,
 }
 
@@ -448,7 +449,7 @@ async fn session(
             Some(msg) = result_rx.recv() => {
                 if let Err(e) = send(&mut ws, msg, remaining(last_frame)).await { break Err(e); }
             }
-            report = routes.next(!facts.ipv6.is_empty()) => {
+            report = routes.next() => {
                 if let Err(e) = send(&mut ws, notify("route.result", report), remaining(last_frame)).await { break Err(e); }
             }
             incoming = ws.next() => {
@@ -651,8 +652,12 @@ fn respawn_ping_tasks(
         wanted.truncate(MAX_PING_TASKS);
     }
     running.retain(|(task, handle)| {
-        let keep =
-            wanted.iter().any(|w| w.id == task.id && w.target == task.target && w.interval == task.interval);
+        let keep = wanted.iter().any(|w| {
+            w.id == task.id
+                && w.target == task.target
+                && w.interval == task.interval
+                && w.family == task.family
+        });
         if !keep {
             handle.abort();
         }
@@ -675,7 +680,7 @@ fn respawn_ping_tasks(
             let mut said = false;
             loop {
                 ticker.tick().await;
-                let Some(latency) = tcp_ping(&spawned.target).await else {
+                let Some(latency) = tcp_ping(&spawned.target, spawned.family).await else {
                     if !std::mem::replace(&mut said, true) {
                         eprintln!(
                             "{}: name resolution runs past {}ms, so these rounds report no sample \
@@ -734,7 +739,7 @@ const MAX_PING_ADDRS: usize = 3;
 /// require either a genuinely overrunning resolver or a test-only deadline
 /// parameter. The assertions below spell `Some(-1)`, so collapsing the two
 /// answers back into one `i32` fails to compile.
-async fn tcp_ping(target: &str) -> Option<i32> {
+async fn tcp_ping(target: &str, family: Option<route::Family>) -> Option<i32> {
     // Bounded by the handshake deadline: a resolution slower than a connect is
     // useless as a latency sample, and `lookup_host` has no deadline of its own
     // -- musl waits five seconds on a black-holed nameserver.
@@ -747,7 +752,7 @@ async fn tcp_ping(target: &str) -> Option<i32> {
     // A resolution error is an unreachable target, which is what -1 reports.
     // Only the deadline above is ambiguous.
     let Ok(addresses) = resolved else { return Some(-1) };
-    Some(handshake(addresses).await)
+    Some(handshake(addresses.filter(|addr| family.is_none_or(|f| f.matches(addr.ip())))).await)
 }
 
 /// Round-trip time of the first address that completes a handshake.
@@ -869,12 +874,17 @@ mod tests {
         // A loopback handshake completes within a millisecond, so this reads 0
         // either way; what it pins is the contract that reachable is
         // non-negative and unreachable is -1.
-        assert!(tcp_ping(&addr.to_string()).await.unwrap() >= 0);
-        assert_eq!(tcp_ping("127.0.0.1:1").await, Some(-1), "nothing is listening there");
+        assert!(tcp_ping(&addr.to_string(), Some(route::Family::V4)).await.unwrap() >= 0);
+        assert_eq!(tcp_ping(&addr.to_string(), Some(route::Family::V6)).await, Some(-1));
+        assert_eq!(tcp_ping("127.0.0.1:1", None).await, Some(-1), "nothing is listening there");
         // A failed resolution is an unreachable target, not a missing sample.
         // std rejects this port before the resolver is reached, so the
         // assertion needs no network.
-        assert_eq!(tcp_ping("127.0.0.1:99999").await, Some(-1), "an unresolvable target is unreachable");
+        assert_eq!(
+            tcp_ping("127.0.0.1:99999", None).await,
+            Some(-1),
+            "an unresolvable target is unreachable"
+        );
 
         // First address dead: a dual-stack target on a host whose v6 goes
         // nowhere. The probe advances rather than reporting it unreachable.
@@ -1076,7 +1086,8 @@ mod tests {
         let _g = rt.enter();
         let (tx, _rx) = mpsc::channel(8);
         let mut running = Vec::new();
-        let task = |id, target: &str, interval| PingTask { id, target: target.into(), interval };
+        let task =
+            |id, target: &str, interval| PingTask { id, target: target.into(), family: None, interval };
 
         respawn_ping_tasks(&mut running, vec![task(1, "a:1", 60), task(2, "b:2", 60)], &tx);
         assert_eq!(running.len(), 2);
@@ -1097,6 +1108,10 @@ mod tests {
         rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
         assert!(replaced.is_finished(), "the old one is stopped, not left probing beside it");
         assert!(!running[0].1.is_finished(), "the unchanged one keeps running");
+
+        let v6 = PingTask { family: Some(route::Family::V6), ..task(1, "a:1", 60) };
+        respawn_ping_tasks(&mut running, vec![v6], &tx);
+        assert_ne!(running[0].1.id(), first, "changing just the family must restart the probe");
 
         // Interval 0 must not take the probe down: tokio's interval panics on
         // a zero period, and a panicked task stops reporting silently.
