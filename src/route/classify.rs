@@ -31,7 +31,13 @@ fn backbone(ip: IpAddr) -> Option<Backbone> {
             [69, 194, 163 | 165 | 166 | 171..=173 | 175, _] | [203, 12, 200..=205, _] | [203, 33, 10, _] => {
                 Some(Ctg)
             }
-            [218, 105, ..] | [210, 51, ..] => Some(Unicom9929),
+            // 210.78.0/19 (unannounced UNICOM-CN) and 210.14.192/18 (AS9929) are CUII transit ranges;
+            // the remaining blocks in 210.78/16 and 210.14/16 include non-Unicom networks.
+            // https://rdap.apnic.net/ip/210.78.28.161  https://rdap.apnic.net/ip/210.14.192.1
+            // https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS9929
+            [218, 105, ..] | [210, 51, ..] | [210, 78, 0..=31, _] | [210, 14, 192..=255, _] => {
+                Some(Unicom9929)
+            }
             [219, 158, ..] => Some(Unicom4837),
             // Match specific CMIN2 interfaces before the broader CMI-INT-AS-AP and CMI-INT-HK allocations.
             // https://rdap.apnic.net/ip/223.118.0.0  https://rdap.apnic.net/ip/223.121.0.0
@@ -147,6 +153,26 @@ mod tests {
     }
 
     #[test]
+    fn frankfurt_to_fujian_unicom_9929() {
+        let destination = "36.248.48.211".parse().unwrap();
+        let hops = [
+            None,
+            None,
+            None,
+            Some("162.255.48.205".parse().unwrap()),
+            Some("210.78.28.161".parse().unwrap()),
+            Some("210.78.30.166".parse().unwrap()),
+            Some("219.158.32.45".parse().unwrap()),
+            None,
+            Some("219.158.18.238".parse().unwrap()),
+            Some("58.22.97.246".parse().unwrap()),
+            Some("58.22.97.78".parse().unwrap()),
+        ];
+        let (label, inferred, _) = classify(&hops, destination, false);
+        assert_eq!((label, inferred), ("9929", true));
+    }
+
+    #[test]
     fn backbone_handoffs_holes_and_access_only_evidence() {
         let dest = "2408:8888::8".parse().unwrap();
         for (trace, reached, expected) in [
@@ -166,6 +192,14 @@ mod tests {
             ("69.194.165.1", true, ("CTG", true)),
             ("* 218.105.1.1 210.51.1.1 219.158.1.1", false, ("9929", true)),
             ("218.105.1.1 223.120.128.0", true, ("9929", true)),
+            ("210.78.0.1", true, ("9929", false)),
+            ("210.78.31.255", true, ("9929", false)),
+            ("210.78.32.0", true, ("unknown", false)),
+            ("210.78.134.1", true, ("unknown", false)),
+            ("210.78.160.1", true, ("unknown", false)),
+            ("210.14.191.255", true, ("unknown", false)),
+            ("210.14.192.1", true, ("9929", false)),
+            ("210.14.255.254", true, ("9929", false)),
             ("* 219.158.1.2", false, ("4837", true)),
             ("* 223.118.18.158", false, ("CMI", true)),
             ("221.183.92.205", true, ("CMI", true)),
