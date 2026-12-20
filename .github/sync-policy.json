@@ -1,0 +1,16 @@
+{
+  "repo_name": "Apparux/agent",
+  "upstream_repo": "monitor-probe/agent",
+  "version_scheme": "cargo",
+  "lockfiles": [
+    "Cargo.lock"
+  ],
+  "keep_ours_patterns": [],
+  "search_subdirs": [],
+  "fork_context": [
+    "Cargo.toml MUST keep `repository = \"https://github.com/Apparux/agent\"` and keep the fork version (never downgrade to upstream version).",
+    ".github/workflows/release.yml MUST keep the exact fork Ed25519 PUBLIC_KEY (`MCowBQYDK2VwAyEAUGVqo0O8jLQGOv6eGKCoNN2S1H7HGOCDZf76JPgeblU=`) matching Apparux/monitor's AGENT_SIGNING_KEY.",
+    ".github/workflows/ci.yml MUST keep checking against `Apparux/monitor` with `ROUTE_E2E=1` and `ROUTE_E2E=old-hub`.",
+    "Preserve all fork route-probing code (`src/route.rs`, `src/route/*`, AS9929/CMI/CTG carrier inference rules, dual-stack trace fallback, family-aware ping, and route reporting in `src/main.rs`)."
+  ]
+}
