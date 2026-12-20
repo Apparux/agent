@@ -16,6 +16,11 @@ on:
         required: false
         default: false
         type: boolean
+      ai_model:
+        description: "Optional model override ('auto', 'auto:claude,gpt', or comma-separated models)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -40,7 +45,8 @@ jobs:
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
       AI_PROVIDER: ${{ vars.AI_PROVIDER || 'openai' }}
       AI_BASE_URL: ${{ vars.AI_BASE_URL || '' }}
-      AI_MODEL: ${{ vars.AI_MODEL || '' }}
+      AI_MODEL: ${{ inputs.ai_model || vars.AI_MODEL || 'auto' }}
+      AI_MODEL_PREFER: ${{ vars.AI_MODEL_PREFER || '' }}
       DRY_RUN: ${{ inputs.dry_run == true }}
       SKIP_RELEASE: ${{ inputs.skip_release == true }}
     steps:

@@ -3,7 +3,7 @@
 Pure-stdlib AI-assisted upstream sync helper for GitHub Actions.
 
 Subcommands:
-  - check-config       Validate AI env vars (never prints secrets)
+  - check-config       Validate AI env vars and preview auto-selected model(s) (never prints secrets)
   - resolve-conflicts  Resolve unmerged git files (lockfiles deterministically, code via LLM)
   - repair             Analyze failed verification/CI logs and apply targeted fixes via LLM
   - bump-version       Compute next monotonic SemVer >= upstream, update manifests/locks/notes
@@ -12,6 +12,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import datetime
 import fnmatch
 import json
 import os
@@ -38,16 +39,39 @@ PROTECTED_PATTERNS = (
 
 UNMERGED_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
-DEFAULT_MODELS = {
-    "openai": "gpt-4.1",
-    "anthropic": "claude-sonnet-4-5",
-    "gemini": "gemini-2.5-pro",
+# Only used if AI_MODEL=auto and the endpoint disables GET /models
+EMERGENCY_FALLBACK_MODELS = {
+    "openai": ["gpt-4.1", "gpt-4o", "deepseek-chat"],
+    "anthropic": ["claude-sonnet-4-5", "claude-3-7-sonnet-latest"],
+    "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
 }
+
+NON_CHAT_MODEL_RE = re.compile(
+    r"(?:^|[-_/.:])("
+    r"embed|embedding|bge|rerank|moderation|whisper|tts|audio|realtime|transcribe|diarize|"
+    r"dall-?e|image|imagen|flux|midjourney|mj|ideogram|cogview|wanx|kolors|sdxl|stable-diffusion|"
+    r"sora|veo|kling|vidu|jimeng|runway|luma|pika|minimax-video|"
+    r"suno|udio|lyria|cosyvoice|paraformer|fish-speech|"
+    r"search-preview|deep-research|computer-use|banana|"
+    r"davinci|babbage|curie|ada|text-moderation|text-search|code-search|"
+    r"aqa|gecko|bisheng|ocr"
+    r")(?:$|[-_/.:\d])",
+    re.I,
+)
+
+LOW_TIER_HINT_RE = re.compile(
+    r"(?:^|[-_/.:])(mini|nano|lite|haiku|small|tiny|micro|instant|free|8b|7b|4b|3b|2b|1b|0\.5b)(?:$|[-_/.:])",
+    re.I,
+)
 
 FULL_FILE_MAX_LINES = 1000
 FULL_FILE_MAX_BYTES = 65_000
 CLUSTER_MERGE_GAP = 140
 CLUSTER_CONTEXT_LINES = 80
+MAX_AUTO_CANDIDATES = 6
+
+# In-process cache for discovered & ordered models during a single run
+_RESOLVED_MODEL_CHAIN: list[str] | None = None
 
 
 def log(msg: str) -> None:
@@ -102,7 +126,7 @@ def safe_repo_path(repo_root: Path, rel_path: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# LLM client (OpenAI-compatible / Anthropic / Gemini)
+# URL normalization & Auto Model Discovery
 # ---------------------------------------------------------------------------
 
 
@@ -118,6 +142,13 @@ def normalize_openai_url(base_url: str) -> str:
     return f"{raw}/chat/completions"
 
 
+def normalize_openai_models_url(base_url: str) -> str:
+    chat_url = normalize_openai_url(base_url)
+    if chat_url.endswith("/chat/completions"):
+        return chat_url[: -len("/chat/completions")] + "/models"
+    return chat_url.rstrip("/") + "/models"
+
+
 def normalize_anthropic_url(base_url: str) -> str:
     raw = base_url.strip().rstrip("/")
     if not raw:
@@ -130,16 +161,36 @@ def normalize_anthropic_url(base_url: str) -> str:
     return f"{raw}/messages"
 
 
-def normalize_gemini_url(base_url: str, model: str) -> str:
+def normalize_anthropic_models_url(base_url: str) -> str:
+    msg_url = normalize_anthropic_url(base_url)
+    if msg_url.endswith("/messages"):
+        return msg_url[: -len("/messages")] + "/models?limit=100"
+    return msg_url.rstrip("/") + "/models?limit=100"
+
+
+def normalize_gemini_base(base_url: str) -> str:
     raw = base_url.strip().rstrip("/")
     if not raw:
-        raw = "https://generativelanguage.googleapis.com/v1beta"
+        return "https://generativelanguage.googleapis.com/v1beta"
+    if ":generateContent" in raw:
+        raw = raw.split("/models/")[0]
+    parsed = urllib.parse.urlparse(raw)
+    if not parsed.path or parsed.path == "/":
+        return f"{raw}/v1beta"
+    return raw
+
+
+def normalize_gemini_url(base_url: str, model: str) -> str:
+    raw = base_url.strip().rstrip("/")
     if ":generateContent" in raw:
         return raw
-    if not urllib.parse.urlparse(raw).path or urllib.parse.urlparse(raw).path == "/":
-        raw = f"{raw}/v1beta"
+    base = normalize_gemini_base(raw)
     model_path = model if model.startswith("models/") else f"models/{model}"
-    return f"{raw}/{model_path}:generateContent"
+    return f"{base}/{model_path}:generateContent"
+
+
+def normalize_gemini_models_url(base_url: str) -> str:
+    return f"{normalize_gemini_base(base_url)}/models?pageSize=200"
 
 
 def get_ai_config() -> dict[str, Any]:
@@ -155,7 +206,8 @@ def get_ai_config() -> dict[str, Any]:
 
     api_key = (os.environ.get("AI_API_KEY") or "").strip()
     base_url = (os.environ.get("AI_BASE_URL") or "").strip()
-    model = (os.environ.get("AI_MODEL") or DEFAULT_MODELS[provider]).strip()
+    model_spec = (os.environ.get("AI_MODEL") or "auto").strip()
+    prefer_raw = (os.environ.get("AI_MODEL_PREFER") or "").strip()
     timeout = int((os.environ.get("AI_TIMEOUT") or "300").strip())
     temp_raw = (os.environ.get("AI_TEMPERATURE") or "0.1").strip()
     temperature: float | None = float(temp_raw) if temp_raw else None
@@ -164,10 +216,18 @@ def get_ai_config() -> dict[str, Any]:
         "provider": provider,
         "api_key": api_key,
         "base_url": base_url,
-        "model": model,
+        "model_spec": model_spec,
+        "prefer": [p.strip().lower() for p in prefer_raw.split(",") if p.strip()],
         "timeout": timeout,
         "temperature": temperature,
     }
+
+
+def _http_get_json(url: str, headers: dict[str, str], timeout: int) -> Any:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
 
 
 def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int) -> dict[str, Any]:
@@ -178,21 +238,348 @@ def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], 
     return json.loads(raw)
 
 
-def call_llm(system_prompt: str, user_prompt: str) -> str:
-    cfg = get_ai_config()
-    if not cfg["api_key"]:
-        raise RuntimeError("AI_API_KEY secret is not configured")
+def _parse_created_ts(entry: dict[str, Any]) -> int:
+    created = entry.get("created")
+    if isinstance(created, (int, float)) and created > 0:
+        return int(created)
+    created_at = entry.get("created_at")
+    if isinstance(created_at, str) and created_at:
+        try:
+            iso = created_at.replace("Z", "+00:00")
+            return int(datetime.datetime.fromisoformat(iso).timestamp())
+        except ValueError:
+            pass
+    return 0
 
+
+def _extract_model_date(model_id: str) -> int:
+    # Match YYYY-MM-DD or YYYYMMDD
+    m = re.search(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)", model_id)
+    if m:
+        return int(f"{m.group(1)}{m.group(2)}{m.group(3)}")
+    return 0
+
+
+def _extract_model_version(model_id: str) -> tuple[int, int, int]:
+    """Extract primary model version tuple (major, minor, patch) ignoring 8-digit dates."""
+    name = model_id.lower().split("/")[-1]
+    # Remove explicit date stamps like 20250929 or 2025-09-29 and parameter counts like 70b / 32b / 235b
+    cleaned = re.sub(r"20\d{2}[-_]?\d{2}[-_]?\d{2}", " ", name)
+    cleaned = re.sub(r"\b\d+(?:\.\d+)?[bm]\b", " ", cleaned)
+    cleaned = re.sub(r"\b(?:128k|200k|256k|1m|32k|16k|8k)\b", " ", cleaned)
+
+    # Family-specific patterns (ordered most specific first)
+    patterns = [
+        # claude-sonnet-4-6, claude-opus-4.5, claude-3-7-sonnet, claude-3.5-sonnet
+        r"claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d+))?(?:[.-](\d+))?",
+        # gpt-5.4, gpt-4.1, gpt-4o -> treat 4o as (4, 0, 5) via fallback below
+        r"gpt-(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+        # o4-mini, o3, o1
+        r"\bo(\d+)(?:\.(\d+))?",
+        # gemini-3.5-pro, gemini-2.5-pro, gemini-3-pro
+        r"gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+        # deepseek-v3.2, deepseek-r2, deepseek-v4
+        r"deepseek-[vr](\d+)(?:\.(\d+))?(?:\.(\d+))?",
+        # qwen3.5, qwen2.5-coder, glm-4.7, kimi-k2.5, llama-4
+        r"(?:qwen|glm|kimi-k|llama|mistral|grok)[-]?(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+    ]
+    for pat in patterns:
+        m = re.search(pat, cleaned)
+        if m:
+            maj = int(m.group(1))
+            min_v = int(m.group(2)) if m.lastindex and m.lastindex >= 2 and m.group(2) else 0
+            pat_v = int(m.group(3)) if m.lastindex and m.lastindex >= 3 and m.group(3) else 0
+            # Guard against huge junk numbers
+            if maj <= 50 and min_v <= 50 and pat_v <= 50:
+                return (maj, min_v, pat_v)
+
+    # Generic fallback: first small version-like number
+    m = re.search(r"(\d+)(?:\.(\d+))?", cleaned)
+    if m:
+        maj = int(m.group(1))
+        min_v = int(m.group(2)) if m.group(2) else 0
+        if maj <= 50 and min_v <= 50:
+            return (maj, min_v, 0)
+    return (0, 0, 0)
+
+
+def _model_family(model_id: str) -> str:
+    low = model_id.lower()
+    if "claude" in low:
+        return "claude"
+    if re.search(r"(?:^|[-_/])(gpt-|o[1-9]\b|o[1-9]-|chatgpt)", low):
+        return "openai"
+    if "gemini" in low:
+        return "gemini"
+    if "deepseek" in low:
+        return "deepseek"
+    if "qwen" in low:
+        return "qwen"
+    if "glm" in low:
+        return "glm"
+    if "kimi" in low:
+        return "kimi"
+    if "grok" in low:
+        return "grok"
+    return "other"
+
+
+def is_eligible_chat_model(model_id: str) -> bool:
+    low = model_id.lower().strip()
+    if not low:
+        return False
+    if NON_CHAT_MODEL_RE.search(low):
+        return False
+    # Legacy OpenAI instruct/completions-only models
+    if low.endswith("-instruct") and low.startswith("gpt-3.5"):
+        return False
+    if low.endswith(":online"):
+        return False
+    # OpenAI Responses-API-only variants on many endpoints (deprioritized/excluded unless explicitly requested)
+    if re.search(r"(?:^|[-_/])gpt-5(?:\.\d+)?-(?:pro|codex)(?:$|[-_])", low):
+        return False
+    return True
+
+
+def score_model_for_coding(
+    model_id: str,
+    created_ts: int,
+    prefer_keywords: list[str],
+) -> tuple[int, int, tuple[int, int, int], int, int, int]:
+    """Return a sortable score tuple (higher is better) for selecting the latest strong coding model."""
+    low = model_id.lower()
+    name = low.split("/")[-1]
+    family = _model_family(low)
+    ver = _extract_model_version(low)
+    date_num = _extract_model_date(low)
+    is_low_tier = bool(LOW_TIER_HINT_RE.search(name))
+    is_alias = 1 if date_num == 0 and "preview" not in name and "exp" not in name else 0
+
+    # 1. Explicit user preference rank (0 if no prefer_keywords configured)
+    pref_score = 0
+    if prefer_keywords:
+        for idx, kw in enumerate(prefer_keywords):
+            if kw in low:
+                pref_score = 100 - idx
+                break
+
+    # 2. Coding capability tier (future-proof across versions)
+    tier = 40
+    if family == "claude":
+        if "opus" in name or "sonnet" in name:
+            tier = 100 if ver >= (4, 0, 0) else 85
+        elif "haiku" in name:
+            tier = 62
+        else:
+            tier = 75
+    elif family == "openai":
+        if "gpt-" in name:
+            if ver >= (5, 0, 0):
+                tier = 70 if is_low_tier else 100
+            elif ver >= (4, 1, 0):
+                tier = 66 if is_low_tier else 90
+            elif "4o" in name:
+                tier = 64 if is_low_tier else 84
+            else:
+                tier = 55
+        elif re.search(r"(?:^|[-_/])o([3-9])", name):
+            tier = 74 if is_low_tier else 96
+        else:
+            tier = 70
+    elif family == "gemini":
+        if "pro" in name:
+            tier = 98 if ver >= (2, 5, 0) else 82
+        elif "flash" in name:
+            tier = 64 if is_low_tier else 84
+        else:
+            tier = 76
+    elif family == "deepseek":
+        if "reasoner" in name or "r2" in name or "r1" in name:
+            tier = 94
+        elif ver >= (3, 0, 0) or "chat" in name or "coder" in name:
+            tier = 92
+        else:
+            tier = 75
+    elif family in {"qwen", "glm", "kimi", "grok"}:
+        if "coder" in name or "max" in name or "plus" in name or ver >= (3, 0, 0):
+            tier = 84
+        else:
+            tier = 68
+    else:
+        if "coder" in name or "code" in name:
+            tier = 72
+        elif is_low_tier:
+            tier = 30
+
+    # Small penalty for preview/beta/exp or `:free` variants compared to stable GA in the same tier/version
+    stability = 2
+    if ":free" in low or "-free" in low:
+        stability = 0
+    elif any(tok in name for tok in ("preview", "exp", "beta", "alpha", "nightly")):
+        stability = 1
+
+    # Tie-breaker tuple: preference -> coding tier -> version -> GA stability -> clean alias -> date -> created_ts
+    return (pref_score, tier, ver, stability, is_alias, date_num, created_ts)
+
+
+def rank_discovered_models(
+    entries: list[dict[str, Any]],
+    prefer_keywords: list[str],
+    max_candidates: int = MAX_AUTO_CANDIDATES,
+) -> list[str]:
+    """Filter, rank, and pick a diverse top-N fallback chain of latest coding models."""
+    scored: list[tuple[tuple[Any, ...], str, str]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        mid = str(entry.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        if not is_eligible_chat_model(mid):
+            continue
+        created_ts = _parse_created_ts(entry)
+        score = score_model_for_coding(mid, created_ts, prefer_keywords)
+        # If user specified explicit filter via auto:kw1,kw2 and at least one matches, prioritize matches
+        scored.append((score, _model_family(mid), mid))
+
+    if not scored:
+        return []
+
+    # Sort descending by score, then prefer shorter canonical IDs on exact ties
+    scored.sort(key=lambda item: (item[0], -len(item[2])), reverse=True)
+
+    # Pick diverse top candidates: take top 2 overall, then include best from other strong families
+    # so if one upstream channel/family is down on a relay, fallback switches family seamlessly.
+    selected: list[str] = []
+    family_counts: dict[str, int] = {}
+
+    for _score, fam, mid in scored:
+        if len(selected) >= max_candidates:
+            break
+        # First pass: at most 2 per family so fallback chain spans families when available
+        if family_counts.get(fam, 0) < 2:
+            selected.append(mid)
+            family_counts[fam] = family_counts.get(fam, 0) + 1
+
+    # If still fewer than max_candidates (e.g. single-family provider), top up with remaining highest-ranked
+    if len(selected) < max_candidates:
+        for _score, _fam, mid in scored:
+            if len(selected) >= max_candidates:
+                break
+            if mid not in selected:
+                selected.append(mid)
+
+    return selected
+
+
+def fetch_available_models(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    provider = cfg["provider"]
+    api_key = cfg["api_key"]
+    timeout = min(cfg["timeout"], 30)
+
+    if provider == "openai":
+        url = normalize_openai_models_url(cfg["base_url"])
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "apparux-auto-sync/1.0",
+        }
+        data = _http_get_json(url, headers, timeout)
+        raw_list = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        return [item for item in raw_list if isinstance(item, dict) and item.get("id")]
+
+    if provider == "anthropic":
+        url = normalize_anthropic_models_url(cfg["base_url"])
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "apparux-auto-sync/1.0",
+        }
+        data = _http_get_json(url, headers, timeout)
+        raw_list = data.get("data", []) if isinstance(data, dict) else []
+        return [item for item in raw_list if isinstance(item, dict) and item.get("id")]
+
+    # gemini
+    url = normalize_gemini_models_url(cfg["base_url"])
+    headers = {
+        "x-goog-api-key": api_key,
+        "User-Agent": "apparux-auto-sync/1.0",
+    }
+    data = _http_get_json(url, headers, timeout)
+    raw_list = data.get("models", []) if isinstance(data, dict) else []
+    out: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        methods = item.get("supportedGenerationMethods")
+        if isinstance(methods, list) and "generateContent" not in methods:
+            continue
+        name = str(item.get("name") or "")
+        if name.startswith("models/"):
+            name = name[len("models/") :]
+        if name:
+            out.append({"id": name})
+    return out
+
+
+def resolve_model_chain(cfg: dict[str, Any], *, force_refresh: bool = False) -> list[str]:
+    global _RESOLVED_MODEL_CHAIN
+    if _RESOLVED_MODEL_CHAIN is not None and not force_refresh:
+        return _RESOLVED_MODEL_CHAIN
+
+    spec = cfg["model_spec"]
+    prefer = list(cfg["prefer"])
+    provider = cfg["provider"]
+
+    is_auto = not spec or spec.lower() == "auto" or spec.lower().startswith("auto:")
+    if not is_auto:
+        chain = [m.strip() for m in spec.split(",") if m.strip()]
+        _RESOLVED_MODEL_CHAIN = chain
+        return chain
+
+    # Support AI_MODEL="auto:claude,gpt" shorthand in addition to AI_MODEL_PREFER
+    if spec.lower().startswith("auto:"):
+        extra = [k.strip().lower() for k in spec[5:].split(",") if k.strip()]
+        prefer = extra + [k for k in prefer if k not in extra]
+
+    if not cfg["api_key"]:
+        _RESOLVED_MODEL_CHAIN = list(EMERGENCY_FALLBACK_MODELS[provider])
+        return _RESOLVED_MODEL_CHAIN
+
+    try:
+        entries = fetch_available_models(cfg)
+        ranked = rank_discovered_models(entries, prefer, max_candidates=MAX_AUTO_CANDIDATES)
+        if ranked:
+            log(f"Auto-discovered {len(entries)} model(s) from {provider} endpoint -> chain: {ranked}")
+            _RESOLVED_MODEL_CHAIN = ranked
+            return ranked
+        log(f"Model discovery returned {len(entries)} entries but none matched chat criteria; using fallback list.")
+    except Exception as e:
+        log(f"Model auto-discovery failed ({e}); falling back to emergency defaults.")
+
+    _RESOLVED_MODEL_CHAIN = list(EMERGENCY_FALLBACK_MODELS[provider])
+    return _RESOLVED_MODEL_CHAIN
+
+
+# ---------------------------------------------------------------------------
+# LLM client with automatic multi-model fallback
+# ---------------------------------------------------------------------------
+
+
+def _call_single_model(
+    cfg: dict[str, Any],
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> str:
     provider: str = cfg["provider"]
     api_key: str = cfg["api_key"]
-    model: str = cfg["model"]
     timeout: int = cfg["timeout"]
     temperature: float | None = cfg["temperature"]
 
     omit_temperature = False
     last_err: Exception | None = None
 
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             if provider == "openai":
                 url = normalize_openai_url(cfg["base_url"])
@@ -219,7 +606,7 @@ def call_llm(system_prompt: str, user_prompt: str) -> str:
                         part.get("text", "") for part in content if isinstance(part, dict)
                     )
                 if not isinstance(content, str) or not content.strip():
-                    raise RuntimeError(f"Empty response from OpenAI-compatible API (finish_reason={choice.get('finish_reason')})")
+                    raise RuntimeError(f"Empty response from model {model!r} (finish_reason={choice.get('finish_reason')})")
                 return content
 
             if provider == "anthropic":
@@ -243,7 +630,7 @@ def call_llm(system_prompt: str, user_prompt: str) -> str:
                 text_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
                 content = "".join(text_parts)
                 if not content.strip():
-                    raise RuntimeError("Empty response from Anthropic API")
+                    raise RuntimeError(f"Empty response from Anthropic model {model!r}")
                 return content
 
             # gemini
@@ -266,37 +653,66 @@ def call_llm(system_prompt: str, user_prompt: str) -> str:
             parts = data["candidates"][0]["content"]["parts"]
             content = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
             if not content.strip():
-                raise RuntimeError("Empty response from Gemini API")
+                raise RuntimeError(f"Empty response from Gemini model {model!r}")
             return content
 
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:800]
+                err_body = e.read().decode("utf-8", errors="replace")[:600]
             except Exception:
                 pass
-            # Reasoning models (e.g. o1/o3/gpt-5) may reject custom temperature
+            # Reasoning models (e.g. o3/gpt-5) may reject custom temperature
             if e.code == 400 and not omit_temperature and "temperature" in err_body.lower():
-                log("Model rejected temperature parameter; retrying without temperature")
+                log(f"Model {model!r} rejected temperature; retrying without temperature")
                 omit_temperature = True
                 continue
-            last_err = RuntimeError(f"LLM HTTP {e.code}: {err_body}")
-            if e.code in {429, 500, 502, 503, 504} and attempt < 3:
-                wait = 5 * (2 ** (attempt - 1))
-                log(f"Transient LLM HTTP {e.code}, retrying in {wait}s (attempt {attempt}/3)...")
+            last_err = RuntimeError(f"Model {model!r} HTTP {e.code}: {err_body}")
+            # Fast-fail to next fallback model on non-transient model/channel errors (400/403/404)
+            if e.code in {400, 403, 404}:
+                raise last_err from None
+            if e.code in {429, 500, 502, 503, 504} and attempt < 2:
+                wait = 5
+                log(f"Model {model!r} transient HTTP {e.code}, retrying in {wait}s...")
                 time.sleep(wait)
                 continue
             raise last_err from None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as e:
-            last_err = RuntimeError(f"LLM call error: {e}")
-            if attempt < 3:
-                wait = 5 * (2 ** (attempt - 1))
-                log(f"Transient LLM error ({e}), retrying in {wait}s (attempt {attempt}/3)...")
-                time.sleep(wait)
+            last_err = RuntimeError(f"Model {model!r} call error: {e}")
+            if attempt < 2:
+                time.sleep(5)
                 continue
             raise last_err from None
 
-    raise last_err or RuntimeError("LLM call failed")
+    raise last_err or RuntimeError(f"Model {model!r} failed")
+
+
+def call_llm(system_prompt: str, user_prompt: str) -> str:
+    global _RESOLVED_MODEL_CHAIN
+    cfg = get_ai_config()
+    if not cfg["api_key"]:
+        raise RuntimeError("AI_API_KEY secret is not configured")
+
+    chain = list(resolve_model_chain(cfg))
+    errors: list[str] = []
+
+    for idx, model in enumerate(chain):
+        try:
+            result = _call_single_model(cfg, model, system_prompt, user_prompt)
+            # Promote the working model to index 0 for subsequent calls in this run
+            if idx > 0 and _RESOLVED_MODEL_CHAIN is not None and model in _RESOLVED_MODEL_CHAIN:
+                _RESOLVED_MODEL_CHAIN.remove(model)
+                _RESOLVED_MODEL_CHAIN.insert(0, model)
+                log(f"Switched active model to fallback {model!r} for remaining steps")
+            return result
+        except Exception as e:
+            errors.append(str(e))
+            if idx + 1 < len(chain):
+                log(f"Model {model!r} failed ({e}); falling back to {chain[idx + 1]!r}...")
+            else:
+                log(f"Model {model!r} failed ({e}); no more fallback models.")
+
+    raise RuntimeError("All candidate AI models failed:\n" + "\n".join(f"- {err}" for err in errors))
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +793,6 @@ def list_unmerged_files() -> list[tuple[str, str]]:
             continue
         code = entry[:2]
         path = entry[3:]
-        # Renamed/copied entries carry an extra NUL-terminated path
         if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
             i += 1
         if code in UNMERGED_CODES:
@@ -403,8 +818,6 @@ def is_binary_bytes(data: bytes | None) -> bool:
 
 
 def find_conflict_clusters(lines: list[str]) -> list[tuple[int, int]]:
-    """Return 0-based inclusive (start, end) line ranges for each conflict marker block,
-    merged when separated by <= CLUSTER_MERGE_GAP lines."""
     blocks: list[tuple[int, int]] = []
     start: int | None = None
     for idx, line in enumerate(lines):
@@ -467,7 +880,6 @@ def resolve_large_file_by_clusters(
 
     log(f"  Large file ({len(lines)} lines, {len(clusters)} conflict cluster(s)) -> resolving per cluster")
 
-    # Resolve clusters from bottom to top so earlier line indices remain valid
     for idx in range(len(clusters) - 1, -1, -1):
         c_start, c_end = clusters[idx]
         prev_end = clusters[idx - 1][1] + 1 if idx > 0 else 0
@@ -551,7 +963,6 @@ def resolve_full_file(path: str, diff3_text: str, system_prompt: str) -> str:
 
 
 def resolve_tree_conflict(code: str, path: str, system_prompt: str) -> tuple[str, str | None]:
-    """Handle UD, DU, AU, UA conflicts. Returns ('delete', None) or ('write', content)."""
     base_b = git_show_stage(1, path)
     ours_b = git_show_stage(2, path)
     theirs_b = git_show_stage(3, path)
@@ -631,7 +1042,8 @@ def cmd_resolve_conflicts(args: argparse.Namespace) -> int:
         log("ERROR: Real code conflicts require AI_API_KEY, which is not configured.")
         return 2
 
-    log(f"Using AI provider={cfg['provider']} model={cfg['model']} to resolve {len(ai_queue)} file(s)...")
+    chain = resolve_model_chain(cfg)
+    log(f"Using AI provider={cfg['provider']} primary={chain[0]!r} (fallbacks={chain[1:]}) to resolve {len(ai_queue)} file(s)...")
     system_prompt = build_conflict_system_prompt(policy, upstream_log, [p for _, p in ai_queue])
 
     for code, path in ai_queue:
@@ -641,7 +1053,6 @@ def cmd_resolve_conflicts(args: argparse.Namespace) -> int:
             raise RuntimeError(f"Refusing unsafe path: {path}")
 
         if code in {"UU", "AA"}:
-            # Check for binary
             if is_binary_bytes(git_show_stage(2, path)) or is_binary_bytes(git_show_stage(3, path)):
                 log(f"  Binary conflict on {path} -> keeping fork (--ours)")
                 git("checkout", "--ours", "--", path)
@@ -700,10 +1111,8 @@ def cmd_resolve_conflicts(args: argparse.Namespace) -> int:
 def extract_referenced_files(
     log_text: str, repo_root: Path, search_subdirs: list[str] | None = None
 ) -> dict[str, list[int]]:
-    """Find repo-relative file paths and line numbers referenced in build/test logs."""
     refs: dict[str, list[int]] = {}
     subdirs = [s.strip("/") for s in (search_subdirs or []) if s.strip("/")]
-    # Match patterns like src/foo.rs:123:4, web-admin/src/App.tsx(45,12), ./install-hub.sh:10
     pattern = re.compile(
         r"(?:^|[\s'\"(\[])(?:\./)?([A-Za-z0-9_.\-/]+\.(?:tsx|jsx|mjs|cjs|json|toml|yaml|html|rs|ts|js|css|yml|sh))(?![A-Za-z0-9_])(?::(\d+)|\(([0-9]+),\d+\))?",
         re.M,
@@ -731,7 +1140,6 @@ def format_file_for_repair(repo_root: Path, rel: str, focus_lines: list[int], ma
     if len(lines) <= 650 and len(text) <= max_chars:
         return f"<file path=\"{rel}\" mode=\"full\" total_lines=\"{len(lines)}\">\n{text}\n</file>"
 
-    # Large file: build merged context windows around error line numbers
     windows: list[tuple[int, int]] = []
     for ln in sorted(focus_lines):
         s = max(1, ln - 90)
@@ -794,11 +1202,9 @@ def cmd_repair(args: argparse.Namespace) -> int:
         if p.strip() and not is_protected_path(p.strip())
     ]
 
-    # Prioritize files directly referenced in the error log, then changed files
     ordered_files: list[str] = list(refs.keys())
     for p in changed_in_merge:
         if p not in refs and (repo_root / p).is_file():
-            # Skip lockfiles and huge binary assets
             if p in set(policy.get("lockfiles", [])) or p.endswith((".png", ".jpg", ".svg", ".ico")):
                 continue
             ordered_files.append(p)
@@ -850,7 +1256,8 @@ complete new file content
         + "\n\n".join(file_blocks)
     )
 
-    log(f"Calling AI repair (round {args.round}/{args.max_rounds}, check={args.check_name}, provider={cfg['provider']}, model={cfg['model']})...")
+    chain = resolve_model_chain(cfg)
+    log(f"Calling AI repair (round {args.round}/{args.max_rounds}, check={args.check_name}, provider={cfg['provider']}, primary={chain[0]!r})...")
     response = call_llm(system_prompt, user_prompt)
     patches, edits, summary = parse_repair_operations(response)
     if summary:
@@ -860,7 +1267,6 @@ complete new file content
         log("ERROR: AI repair response contained no <patch> or <edit> blocks.")
         return 1
 
-    # Stage proposed file updates in memory first so partial failures never corrupt disk
     staged_contents: dict[str, str] = {}
     applied = 0
 
@@ -973,7 +1379,6 @@ def existing_v_tags() -> set[str]:
         t = line.strip()
         if t:
             tags.add(t)
-    # Also check remote tags if reachable
     remote = git("ls-remote", "--tags", "origin", "refs/tags/v*", check=False)
     for line in remote.splitlines():
         parts = line.split("\t")
@@ -1010,7 +1415,6 @@ def cmd_bump_version(args: argparse.Namespace) -> int:
         cargo_path = repo_root / "Cargo.toml"
         cargo_path.write_text(replace_cargo_version(cargo_path.read_text(encoding="utf-8"), new_ver), encoding="utf-8")
 
-        # Refresh Cargo.lock for workspace crate version
         res = run(["cargo", "update", "--workspace", "--offline"], check=False)
         if res.returncode != 0:
             log("Offline cargo lock update fell back to online cargo update --workspace")
@@ -1040,7 +1444,6 @@ def cmd_bump_version(args: argparse.Namespace) -> int:
                 lock_data["packages"][""]["version"] = new_ver
             lock_path.write_text(json.dumps(lock_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        # Generate release notes file used by build-package.yml
         notes_dir = repo_root / ".github" / "release-notes"
         notes_dir.mkdir(parents=True, exist_ok=True)
         notes_path = notes_dir / f"{new_tag}.md"
@@ -1072,11 +1475,14 @@ def cmd_bump_version(args: argparse.Namespace) -> int:
 def cmd_check_config(_args: argparse.Namespace) -> int:
     cfg = get_ai_config()
     has_key = bool(cfg["api_key"])
+    chain = resolve_model_chain(cfg, force_refresh=True) if has_key else []
     info = {
         "provider": cfg["provider"],
-        "model": cfg["model"],
+        "model_spec": cfg["model_spec"],
+        "prefer": cfg["prefer"],
         "custom_base_url": bool(cfg["base_url"]),
         "has_api_key": has_key,
+        "resolved_chain": chain,
     }
     log(f"AI config: {json.dumps(info)}")
     gh_out = os.environ.get("GITHUB_OUTPUT")
@@ -1084,7 +1490,7 @@ def cmd_check_config(_args: argparse.Namespace) -> int:
         with open(gh_out, "a", encoding="utf-8") as fh:
             fh.write(f"has_ai_key={'true' if has_key else 'false'}\n")
             fh.write(f"ai_provider={cfg['provider']}\n")
-            fh.write(f"ai_model={cfg['model']}\n")
+            fh.write(f"ai_model={chain[0] if chain else cfg['model_spec']}\n")
     print(json.dumps(info))
     return 0
 
