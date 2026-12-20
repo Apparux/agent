@@ -2,6 +2,13 @@
 """
 Pure-stdlib AI-assisted upstream sync helper for GitHub Actions.
 
+Supports automatic discovery and seamless switching across 4 protocols from a single base URL
+(with or without /v1 or /v1beta):
+  1. Anthropic Messages (native):    POST {v1}/messages
+  2. OpenAI Chat Completions:        POST {v1}/chat/completions
+  3. OpenAI Responses API:           POST {v1}/responses
+  4. Gemini Native generateContent:  POST {v1beta}/models/{model}:generateContent
+
 Subcommands:
   - check-config       Validate AI env vars and preview auto-selected model(s) (never prints secrets)
   - resolve-conflicts  Resolve unmerged git files (lockfiles deterministically, code via LLM)
@@ -39,10 +46,14 @@ PROTECTED_PATTERNS = (
 
 UNMERGED_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
+ALL_PROTOCOLS = ("anthropic", "openai_chat", "openai_responses", "gemini")
+
 # Only used if AI_MODEL=auto and the endpoint disables GET /models
 EMERGENCY_FALLBACK_MODELS = {
-    "openai": ["gpt-4.1", "gpt-4o", "deepseek-chat"],
-    "anthropic": ["claude-sonnet-4-5", "claude-3-7-sonnet-latest"],
+    "auto": ["claude-sonnet-4-6", "gpt-5.4", "gpt-4.1", "gemini-2.5-pro", "deepseek-chat"],
+    "anthropic": ["claude-sonnet-4-6", "claude-sonnet-4-5", "claude-3-7-sonnet-latest"],
+    "openai_chat": ["gpt-5.4", "gpt-4.1", "gpt-4o", "deepseek-chat"],
+    "openai_responses": ["gpt-5.4", "gpt-5.4-codex", "gpt-4.1"],
     "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
 }
 
@@ -70,8 +81,11 @@ CLUSTER_MERGE_GAP = 140
 CLUSTER_CONTEXT_LINES = 80
 MAX_AUTO_CANDIDATES = 6
 
-# In-process cache for discovered & ordered models during a single run
+# In-process caches during a single run
 _RESOLVED_MODEL_CHAIN: list[str] | None = None
+_ACTIVE_PAIR: tuple[str, str] | None = None  # (model, protocol) that succeeded
+_UNSUPPORTED_PROTOCOLS: set[str] = set()     # protocols that returned 404/405/501 on this endpoint
+_DISCOVERY_PROTOCOL_HINT: str | None = None
 
 
 def log(msg: str) -> None:
@@ -126,83 +140,133 @@ def safe_repo_path(repo_root: Path, rel_path: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# URL normalization & Auto Model Discovery
+# 4-Protocol URL Normalization (works with or without /v1 or /v1beta)
 # ---------------------------------------------------------------------------
 
 
-def normalize_openai_url(base_url: str) -> str:
+def parse_api_endpoints(base_url: str, api_key: str = "") -> dict[str, Any]:
+    """Derive canonical endpoints for all 4 protocols from any user-supplied base URL.
+
+    Handles bare domains (`https://relay.example.com`), versioned URLs (`/v1`, `/v1beta`,
+    `/api/v1`), or full endpoint URLs (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`,
+    `/v1beta/models/...:generateContent`).
+    """
     raw = base_url.strip().rstrip("/")
+    url_hint: str | None = None
+
     if not raw:
-        return "https://api.openai.com/v1/chat/completions"
-    if raw.endswith("/chat/completions"):
-        return raw
+        # Infer official provider from API key prefix if no base URL is given
+        if api_key.startswith("sk-ant-"):
+            raw = "https://api.anthropic.com/v1"
+            url_hint = "anthropic"
+        elif api_key.startswith("AIza"):
+            raw = "https://generativelanguage.googleapis.com/v1beta"
+            url_hint = "gemini"
+        else:
+            raw = "https://api.openai.com/v1"
+            url_hint = "openai_chat"
+    else:
+        low_raw = raw.lower()
+        if low_raw.endswith("/chat/completions"):
+            url_hint = "openai_chat"
+            raw = raw[: -len("/chat/completions")]
+        elif low_raw.endswith("/responses"):
+            url_hint = "openai_responses"
+            raw = raw[: -len("/responses")]
+        elif low_raw.endswith("/messages"):
+            url_hint = "anthropic"
+            raw = raw[: -len("/messages")]
+        elif ":generatecontent" in low_raw:
+            url_hint = "gemini"
+            idx = low_raw.find("/models/")
+            if idx != -1:
+                raw = raw[:idx]
+        elif low_raw.endswith("/models"):
+            raw = raw[: -len("/models")]
+
+        raw = raw.rstrip("/")
+        parsed_hint = urllib.parse.urlparse(raw)
+        host = (parsed_hint.hostname or "").lower()
+        path_low = parsed_hint.path.lower().rstrip("/")
+        if url_hint is None:
+            if "anthropic.com" in host:
+                url_hint = "anthropic"
+            elif "googleapis.com" in host or path_low.endswith("/v1beta") or path_low.endswith("/v1alpha"):
+                url_hint = "gemini"
+
     parsed = urllib.parse.urlparse(raw)
-    if not parsed.path or parsed.path == "/":
-        return f"{raw}/v1/chat/completions"
-    return f"{raw}/chat/completions"
+    path = parsed.path.rstrip("/")
+
+    # Detect whether path ends with /v1beta, /v1alpha, or /vN (e.g. /v1, /api/v1, /v4)
+    m_beta = re.search(r"(/v\d+(?:beta|alpha))$", path, re.I)
+    m_ver = re.search(r"(/v\d+)$", path, re.I)
+
+    if m_beta:
+        ver_suffix = m_beta.group(1)
+        root_path = path[: -len(ver_suffix)]
+        root_no_ver = urllib.parse.urlunparse(parsed._replace(path=root_path, query="", fragment="")).rstrip("/")
+        v1_base = f"{root_no_ver}/v1"
+        gemini_base = urllib.parse.urlunparse(parsed._replace(path=path, query="", fragment="")).rstrip("/")
+    elif m_ver:
+        ver_suffix = m_ver.group(1)
+        root_path = path[: -len(ver_suffix)]
+        root_no_ver = urllib.parse.urlunparse(parsed._replace(path=root_path, query="", fragment="")).rstrip("/")
+        v1_base = urllib.parse.urlunparse(parsed._replace(path=path, query="", fragment="")).rstrip("/")
+        gemini_base = f"{root_no_ver}/v1beta"
+    else:
+        root_no_ver = urllib.parse.urlunparse(parsed._replace(path=path, query="", fragment="")).rstrip("/")
+        v1_base = f"{root_no_ver}/v1"
+        gemini_base = f"{root_no_ver}/v1beta"
+
+    return {
+        "root_no_ver": root_no_ver,
+        "v1_base": v1_base,
+        "gemini_base": gemini_base,
+        "url_hint": url_hint,
+        "openai_chat_url": f"{v1_base}/chat/completions",
+        "openai_responses_url": f"{v1_base}/responses",
+        "anthropic_url": f"{v1_base}/messages",
+        "openai_models_url": f"{v1_base}/models",
+        "anthropic_models_url": f"{v1_base}/models?limit=100",
+        "gemini_models_url": f"{gemini_base}/models?pageSize=200",
+        "bare_models_url": f"{root_no_ver}/models",
+    }
 
 
-def normalize_openai_models_url(base_url: str) -> str:
-    chat_url = normalize_openai_url(base_url)
-    if chat_url.endswith("/chat/completions"):
-        return chat_url[: -len("/chat/completions")] + "/models"
-    return chat_url.rstrip("/") + "/models"
-
-
-def normalize_anthropic_url(base_url: str) -> str:
-    raw = base_url.strip().rstrip("/")
-    if not raw:
-        return "https://api.anthropic.com/v1/messages"
-    if raw.endswith("/messages"):
-        return raw
-    parsed = urllib.parse.urlparse(raw)
-    if not parsed.path or parsed.path == "/":
-        return f"{raw}/v1/messages"
-    return f"{raw}/messages"
-
-
-def normalize_anthropic_models_url(base_url: str) -> str:
-    msg_url = normalize_anthropic_url(base_url)
-    if msg_url.endswith("/messages"):
-        return msg_url[: -len("/messages")] + "/models?limit=100"
-    return msg_url.rstrip("/") + "/models?limit=100"
-
-
-def normalize_gemini_base(base_url: str) -> str:
-    raw = base_url.strip().rstrip("/")
-    if not raw:
-        return "https://generativelanguage.googleapis.com/v1beta"
-    if ":generateContent" in raw:
-        raw = raw.split("/models/")[0]
-    parsed = urllib.parse.urlparse(raw)
-    if not parsed.path or parsed.path == "/":
-        return f"{raw}/v1beta"
-    return raw
-
-
-def normalize_gemini_url(base_url: str, model: str) -> str:
-    raw = base_url.strip().rstrip("/")
-    if ":generateContent" in raw:
-        return raw
-    base = normalize_gemini_base(raw)
+def gemini_generate_url(base_url: str, model: str, api_key: str = "") -> str:
+    ep = parse_api_endpoints(base_url, api_key)
     model_path = model if model.startswith("models/") else f"models/{model}"
-    return f"{base}/{model_path}:generateContent"
-
-
-def normalize_gemini_models_url(base_url: str) -> str:
-    return f"{normalize_gemini_base(base_url)}/models?pageSize=200"
+    return f"{ep['gemini_base']}/{model_path}:generateContent"
 
 
 def get_ai_config() -> dict[str, Any]:
-    provider = (os.environ.get("AI_PROVIDER") or "openai").strip().lower()
-    if provider in {"openai-compatible", "openai_compatible", "deepseek", "openrouter"}:
-        provider = "openai"
-    if provider in {"claude"}:
-        provider = "anthropic"
-    if provider in {"google"}:
-        provider = "gemini"
-    if provider not in {"openai", "anthropic", "gemini"}:
-        raise ValueError(f"Unsupported AI_PROVIDER={provider!r}; expected openai, anthropic, or gemini")
+    raw_provider = (os.environ.get("AI_PROVIDER") or "auto").strip().lower()
+    provider_aliases = {
+        "": "auto",
+        "auto": "auto",
+        "openai": "openai_chat",
+        "openai-chat": "openai_chat",
+        "openai_chat": "openai_chat",
+        "chat": "openai_chat",
+        "openai-compatible": "openai_chat",
+        "openai_compatible": "openai_chat",
+        "deepseek": "openai_chat",
+        "openrouter": "openai_chat",
+        "responses": "openai_responses",
+        "openai-responses": "openai_responses",
+        "openai_responses": "openai_responses",
+        "codex": "openai_responses",
+        "anthropic": "anthropic",
+        "claude": "anthropic",
+        "messages": "anthropic",
+        "gemini": "gemini",
+        "google": "gemini",
+    }
+    if raw_provider not in provider_aliases:
+        raise ValueError(
+            f"Unsupported AI_PROVIDER={raw_provider!r}; expected auto, anthropic, openai_chat, openai_responses, or gemini"
+        )
+    provider = provider_aliases[raw_provider]
 
     api_key = (os.environ.get("AI_API_KEY") or "").strip()
     base_url = (os.environ.get("AI_BASE_URL") or "").strip()
@@ -238,6 +302,11 @@ def _http_post_json(url: str, headers: dict[str, str], payload: dict[str, Any], 
     return json.loads(raw)
 
 
+# ---------------------------------------------------------------------------
+# Auto Model Discovery & Ranking
+# ---------------------------------------------------------------------------
+
+
 def _parse_created_ts(entry: dict[str, Any]) -> int:
     created = entry.get("created")
     if isinstance(created, (int, float)) and created > 0:
@@ -253,7 +322,6 @@ def _parse_created_ts(entry: dict[str, Any]) -> int:
 
 
 def _extract_model_date(model_id: str) -> int:
-    # Match YYYY-MM-DD or YYYYMMDD
     m = re.search(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)", model_id)
     if m:
         return int(f"{m.group(1)}{m.group(2)}{m.group(3)}")
@@ -261,26 +329,17 @@ def _extract_model_date(model_id: str) -> int:
 
 
 def _extract_model_version(model_id: str) -> tuple[int, int, int]:
-    """Extract primary model version tuple (major, minor, patch) ignoring 8-digit dates."""
     name = model_id.lower().split("/")[-1]
-    # Remove explicit date stamps like 20250929 or 2025-09-29 and parameter counts like 70b / 32b / 235b
     cleaned = re.sub(r"20\d{2}[-_]?\d{2}[-_]?\d{2}", " ", name)
     cleaned = re.sub(r"\b\d+(?:\.\d+)?[bm]\b", " ", cleaned)
     cleaned = re.sub(r"\b(?:128k|200k|256k|1m|32k|16k|8k)\b", " ", cleaned)
 
-    # Family-specific patterns (ordered most specific first)
     patterns = [
-        # claude-sonnet-4-6, claude-opus-4.5, claude-3-7-sonnet, claude-3.5-sonnet
         r"claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d+))?(?:[.-](\d+))?",
-        # gpt-5.4, gpt-4.1, gpt-4o -> treat 4o as (4, 0, 5) via fallback below
         r"gpt-(\d+)(?:\.(\d+))?(?:\.(\d+))?",
-        # o4-mini, o3, o1
         r"\bo(\d+)(?:\.(\d+))?",
-        # gemini-3.5-pro, gemini-2.5-pro, gemini-3-pro
         r"gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?",
-        # deepseek-v3.2, deepseek-r2, deepseek-v4
         r"deepseek-[vr](\d+)(?:\.(\d+))?(?:\.(\d+))?",
-        # qwen3.5, qwen2.5-coder, glm-4.7, kimi-k2.5, llama-4
         r"(?:qwen|glm|kimi-k|llama|mistral|grok)[-]?(\d+)(?:\.(\d+))?(?:\.(\d+))?",
     ]
     for pat in patterns:
@@ -289,11 +348,9 @@ def _extract_model_version(model_id: str) -> tuple[int, int, int]:
             maj = int(m.group(1))
             min_v = int(m.group(2)) if m.lastindex and m.lastindex >= 2 and m.group(2) else 0
             pat_v = int(m.group(3)) if m.lastindex and m.lastindex >= 3 and m.group(3) else 0
-            # Guard against huge junk numbers
             if maj <= 50 and min_v <= 50 and pat_v <= 50:
                 return (maj, min_v, pat_v)
 
-    # Generic fallback: first small version-like number
     m = re.search(r"(\d+)(?:\.(\d+))?", cleaned)
     if m:
         maj = int(m.group(1))
@@ -307,7 +364,7 @@ def _model_family(model_id: str) -> str:
     low = model_id.lower()
     if "claude" in low:
         return "claude"
-    if re.search(r"(?:^|[-_/])(gpt-|o[1-9]\b|o[1-9]-|chatgpt)", low):
+    if re.search(r"(?:^|[-_/])(gpt-|o[1-9]\b|o[1-9]-|chatgpt|codex)", low):
         return "openai"
     if "gemini" in low:
         return "gemini"
@@ -330,13 +387,9 @@ def is_eligible_chat_model(model_id: str) -> bool:
         return False
     if NON_CHAT_MODEL_RE.search(low):
         return False
-    # Legacy OpenAI instruct/completions-only models
     if low.endswith("-instruct") and low.startswith("gpt-3.5"):
         return False
     if low.endswith(":online"):
-        return False
-    # OpenAI Responses-API-only variants on many endpoints (deprioritized/excluded unless explicitly requested)
-    if re.search(r"(?:^|[-_/])gpt-5(?:\.\d+)?-(?:pro|codex)(?:$|[-_])", low):
         return False
     return True
 
@@ -345,8 +398,7 @@ def score_model_for_coding(
     model_id: str,
     created_ts: int,
     prefer_keywords: list[str],
-) -> tuple[int, int, tuple[int, int, int], int, int, int]:
-    """Return a sortable score tuple (higher is better) for selecting the latest strong coding model."""
+) -> tuple[int, int, tuple[int, int, int], int, int, int, int]:
     low = model_id.lower()
     name = low.split("/")[-1]
     family = _model_family(low)
@@ -355,7 +407,6 @@ def score_model_for_coding(
     is_low_tier = bool(LOW_TIER_HINT_RE.search(name))
     is_alias = 1 if date_num == 0 and "preview" not in name and "exp" not in name else 0
 
-    # 1. Explicit user preference rank (0 if no prefer_keywords configured)
     pref_score = 0
     if prefer_keywords:
         for idx, kw in enumerate(prefer_keywords):
@@ -363,7 +414,6 @@ def score_model_for_coding(
                 pref_score = 100 - idx
                 break
 
-    # 2. Coding capability tier (future-proof across versions)
     tier = 40
     if family == "claude":
         if "opus" in name or "sonnet" in name:
@@ -373,7 +423,9 @@ def score_model_for_coding(
         else:
             tier = 75
     elif family == "openai":
-        if "gpt-" in name:
+        if "codex" in name:
+            tier = 72 if is_low_tier else 101
+        elif "gpt-" in name:
             if ver >= (5, 0, 0):
                 tier = 70 if is_low_tier else 100
             elif ver >= (4, 1, 0):
@@ -411,14 +463,12 @@ def score_model_for_coding(
         elif is_low_tier:
             tier = 30
 
-    # Small penalty for preview/beta/exp or `:free` variants compared to stable GA in the same tier/version
     stability = 2
     if ":free" in low or "-free" in low:
         stability = 0
     elif any(tok in name for tok in ("preview", "exp", "beta", "alpha", "nightly")):
         stability = 1
 
-    # Tie-breaker tuple: preference -> coding tier -> version -> GA stability -> clean alias -> date -> created_ts
     return (pref_score, tier, ver, stability, is_alias, date_num, created_ts)
 
 
@@ -427,7 +477,6 @@ def rank_discovered_models(
     prefer_keywords: list[str],
     max_candidates: int = MAX_AUTO_CANDIDATES,
 ) -> list[str]:
-    """Filter, rank, and pick a diverse top-N fallback chain of latest coding models."""
     scored: list[tuple[tuple[Any, ...], str, str]] = []
     seen: set[str] = set()
     for entry in entries:
@@ -439,29 +488,23 @@ def rank_discovered_models(
             continue
         created_ts = _parse_created_ts(entry)
         score = score_model_for_coding(mid, created_ts, prefer_keywords)
-        # If user specified explicit filter via auto:kw1,kw2 and at least one matches, prioritize matches
         scored.append((score, _model_family(mid), mid))
 
     if not scored:
         return []
 
-    # Sort descending by score, then prefer shorter canonical IDs on exact ties
     scored.sort(key=lambda item: (item[0], -len(item[2])), reverse=True)
 
-    # Pick diverse top candidates: take top 2 overall, then include best from other strong families
-    # so if one upstream channel/family is down on a relay, fallback switches family seamlessly.
     selected: list[str] = []
     family_counts: dict[str, int] = {}
 
     for _score, fam, mid in scored:
         if len(selected) >= max_candidates:
             break
-        # First pass: at most 2 per family so fallback chain spans families when available
         if family_counts.get(fam, 0) < 2:
             selected.append(mid)
             family_counts[fam] = family_counts.get(fam, 0) + 1
 
-    # If still fewer than max_candidates (e.g. single-family provider), top up with remaining highest-ranked
     if len(selected) < max_candidates:
         for _score, _fam, mid in scored:
             if len(selected) >= max_candidates:
@@ -472,53 +515,85 @@ def rank_discovered_models(
     return selected
 
 
+def _parse_models_payload(data: Any, *, is_gemini: bool = False) -> list[dict[str, Any]]:
+    if is_gemini and isinstance(data, dict) and isinstance(data.get("models"), list):
+        out: list[dict[str, Any]] = []
+        for item in data["models"]:
+            if not isinstance(item, dict):
+                continue
+            methods = item.get("supportedGenerationMethods")
+            if isinstance(methods, list) and "generateContent" not in methods:
+                continue
+            name = str(item.get("name") or "")
+            if name.startswith("models/"):
+                name = name[len("models/") :]
+            if name:
+                out.append({"id": name})
+        return out
+
+    raw_list = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not raw_list and isinstance(data, dict) and isinstance(data.get("models"), list):
+        return _parse_models_payload(data, is_gemini=True)
+    return [item for item in raw_list if isinstance(item, dict) and item.get("id")]
+
+
 def fetch_available_models(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    provider = cfg["provider"]
+    """Try model discovery across protocols automatically (with or without /v1)."""
+    global _DISCOVERY_PROTOCOL_HINT
     api_key = cfg["api_key"]
-    timeout = min(cfg["timeout"], 30)
+    timeout = min(cfg["timeout"], 25)
+    ep = parse_api_endpoints(cfg["base_url"], api_key)
+    provider = cfg["provider"]
+    hint = ep["url_hint"]
 
-    if provider == "openai":
-        url = normalize_openai_models_url(cfg["base_url"])
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "apparux-auto-sync/1.0",
-        }
-        data = _http_get_json(url, headers, timeout)
-        raw_list = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        return [item for item in raw_list if isinstance(item, dict) and item.get("id")]
-
-    if provider == "anthropic":
-        url = normalize_anthropic_models_url(cfg["base_url"])
-        headers = {
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "User-Agent": "apparux-auto-sync/1.0",
-        }
-        data = _http_get_json(url, headers, timeout)
-        raw_list = data.get("data", []) if isinstance(data, dict) else []
-        return [item for item in raw_list if isinstance(item, dict) and item.get("id")]
-
-    # gemini
-    url = normalize_gemini_models_url(cfg["base_url"])
-    headers = {
+    bearer_headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "apparux-auto-sync/1.0",
+    }
+    anthropic_headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "User-Agent": "apparux-auto-sync/1.0",
+    }
+    gemini_headers = {
         "x-goog-api-key": api_key,
         "User-Agent": "apparux-auto-sync/1.0",
     }
-    data = _http_get_json(url, headers, timeout)
-    raw_list = data.get("models", []) if isinstance(data, dict) else []
-    out: list[dict[str, Any]] = []
-    for item in raw_list:
-        if not isinstance(item, dict):
+
+    attempts: list[tuple[str, str, dict[str, str], bool]] = []
+    openai_probe = ("openai_chat", ep["openai_models_url"], bearer_headers, False)
+    anthropic_probe = ("anthropic", ep["anthropic_models_url"], anthropic_headers, False)
+    gemini_probe = ("gemini", ep["gemini_models_url"], gemini_headers, True)
+    gemini_bearer_probe = ("gemini", ep["gemini_models_url"], bearer_headers, True)
+    bare_probe = ("openai_chat", ep["bare_models_url"], bearer_headers, False)
+
+    if provider == "anthropic" or (provider == "auto" and hint == "anthropic"):
+        attempts = [anthropic_probe, openai_probe, gemini_probe, bare_probe]
+    elif provider == "gemini" or (provider == "auto" and hint == "gemini"):
+        attempts = [gemini_probe, gemini_bearer_probe, openai_probe, anthropic_probe]
+    else:
+        attempts = [openai_probe, anthropic_probe, gemini_probe, gemini_bearer_probe, bare_probe]
+
+    seen_calls: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+    last_err: Exception | None = None
+    for proto_hint, url, headers, is_gem in attempts:
+        key = (url, tuple(sorted(headers.items())))
+        if key in seen_calls:
             continue
-        methods = item.get("supportedGenerationMethods")
-        if isinstance(methods, list) and "generateContent" not in methods:
+        seen_calls.add(key)
+        try:
+            data = _http_get_json(url, headers, timeout)
+            models = _parse_models_payload(data, is_gemini=is_gem)
+            if models:
+                _DISCOVERY_PROTOCOL_HINT = proto_hint
+                return models
+        except Exception as e:
+            last_err = e
             continue
-        name = str(item.get("name") or "")
-        if name.startswith("models/"):
-            name = name[len("models/") :]
-        if name:
-            out.append({"id": name})
-    return out
+
+    if last_err:
+        raise last_err
+    return []
 
 
 def resolve_model_chain(cfg: dict[str, Any], *, force_refresh: bool = False) -> list[str]:
@@ -536,7 +611,6 @@ def resolve_model_chain(cfg: dict[str, Any], *, force_refresh: bool = False) -> 
         _RESOLVED_MODEL_CHAIN = chain
         return chain
 
-    # Support AI_MODEL="auto:claude,gpt" shorthand in addition to AI_MODEL_PREFER
     if spec.lower().startswith("auto:"):
         extra = [k.strip().lower() for k in spec[5:].split(",") if k.strip()]
         prefer = extra + [k for k in prefer if k not in extra]
@@ -549,7 +623,7 @@ def resolve_model_chain(cfg: dict[str, Any], *, force_refresh: bool = False) -> 
         entries = fetch_available_models(cfg)
         ranked = rank_discovered_models(entries, prefer, max_candidates=MAX_AUTO_CANDIDATES)
         if ranked:
-            log(f"Auto-discovered {len(entries)} model(s) from {provider} endpoint -> chain: {ranked}")
+            log(f"Auto-discovered {len(entries)} model(s) -> candidate chain: {ranked}")
             _RESOLVED_MODEL_CHAIN = ranked
             return ranked
         log(f"Model discovery returned {len(entries)} entries but none matched chat criteria; using fallback list.")
@@ -560,29 +634,117 @@ def resolve_model_chain(cfg: dict[str, Any], *, force_refresh: bool = False) -> 
     return _RESOLVED_MODEL_CHAIN
 
 
+def protocols_for_model(cfg: dict[str, Any], model: str) -> list[str]:
+    """Return ordered list of protocols to try for a given model."""
+    provider = cfg["provider"]
+    ep = parse_api_endpoints(cfg["base_url"], cfg["api_key"])
+    url_hint = ep["url_hint"]
+    low = model.lower()
+    family = _model_family(low)
+
+    # Native optimal protocol order per model family
+    if family == "claude":
+        order = ["anthropic", "openai_chat", "openai_responses"]
+    elif family == "gemini":
+        order = ["gemini", "openai_chat", "openai_responses"]
+    elif "codex" in low or re.search(r"gpt-5(?:\.\d+)?-pro\b", low):
+        order = ["openai_responses", "openai_chat"]
+    else:
+        order = ["openai_chat", "openai_responses", "anthropic"]
+
+    # If user explicitly pasted a specific endpoint path (/messages, /responses, etc.) or host, prioritize it
+    if url_hint and url_hint in ALL_PROTOCOLS:
+        order = [url_hint] + [p for p in order if p != url_hint]
+
+    # If user explicitly pinned AI_PROVIDER (not auto), keep it #1 (still allow OpenAI Chat <-> Responses fallback)
+    if provider != "auto":
+        if provider == "openai_chat":
+            order = ["openai_chat", "openai_responses"]
+        elif provider == "openai_responses":
+            order = ["openai_responses", "openai_chat"]
+        else:
+            order = [provider] + [p for p in order if p != provider]
+    else:
+        # Ensure all 4 protocols are reachable as fallback in pure auto mode
+        for p in ALL_PROTOCOLS:
+            if p not in order:
+                order.append(p)
+        # Skip protocols already proven 404/405/501 (route not enabled on this relay)
+        filtered = [p for p in order if p not in _UNSUPPORTED_PROTOCOLS]
+        if filtered:
+            order = filtered
+
+    return order
+
+
 # ---------------------------------------------------------------------------
-# LLM client with automatic multi-model fallback
+# 4-Protocol LLM Execution with Auto-Switching & Fallback
 # ---------------------------------------------------------------------------
 
 
-def _call_single_model(
+def _extract_responses_text(data: dict[str, Any]) -> str:
+    direct = data.get("output_text")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    chunks: list[str] = []
+    for item in data.get("output", []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message":
+            for part in item.get("content", []):
+                if isinstance(part, dict) and part.get("type") in {"output_text", "text"}:
+                    t = part.get("text")
+                    if isinstance(t, str):
+                        chunks.append(t)
+        elif isinstance(item.get("text"), str):
+            chunks.append(item["text"])
+    return "".join(chunks)
+
+
+def _extract_gemini_text(data: dict[str, Any]) -> str:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    # Skip Gemini thinking parts (`"thought": true`) so only the final answer is returned
+    non_thought = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+    ]
+    if non_thought:
+        return "".join(non_thought)
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
+
+
+class ProtocolCallError(RuntimeError):
+    def __init__(self, message: str, *, status_code: int | None = None, route_unsupported: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.route_unsupported = route_unsupported
+
+
+def _call_model_via_protocol(
     cfg: dict[str, Any],
     model: str,
+    protocol: str,
     system_prompt: str,
     user_prompt: str,
 ) -> str:
-    provider: str = cfg["provider"]
     api_key: str = cfg["api_key"]
     timeout: int = cfg["timeout"]
     temperature: float | None = cfg["temperature"]
+    ep = parse_api_endpoints(cfg["base_url"], api_key)
 
     omit_temperature = False
-    last_err: Exception | None = None
+    use_bearer_fallback = False
+    anthropic_max_tokens = 16384
+    last_err: ProtocolCallError | None = None
 
-    for attempt in range(1, 3):
+    for attempt in range(1, 4):
         try:
-            if provider == "openai":
-                url = normalize_openai_url(cfg["base_url"])
+            if protocol == "openai_chat":
+                url = ep["openai_chat_url"]
                 headers = {
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
@@ -602,24 +764,46 @@ def _call_single_model(
                 msg = choice.get("message", {})
                 content = msg.get("content")
                 if isinstance(content, list):
-                    content = "".join(
-                        part.get("text", "") for part in content if isinstance(part, dict)
-                    )
+                    content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
                 if not isinstance(content, str) or not content.strip():
-                    raise RuntimeError(f"Empty response from model {model!r} (finish_reason={choice.get('finish_reason')})")
+                    raise ProtocolCallError(f"Empty openai_chat response from {model!r}")
                 return content
 
-            if provider == "anthropic":
-                url = normalize_anthropic_url(cfg["base_url"])
+            if protocol == "openai_responses":
+                url = ep["openai_responses_url"]
                 headers = {
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
+                    "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                     "User-Agent": "apparux-auto-sync/1.0",
                 }
                 payload = {
                     "model": model,
-                    "max_tokens": 16384,
+                    "instructions": system_prompt,
+                    "input": user_prompt,
+                }
+                if temperature is not None and not omit_temperature:
+                    payload["temperature"] = temperature
+                data = _http_post_json(url, headers, payload, timeout)
+                content = _extract_responses_text(data)
+                if not content.strip():
+                    raise ProtocolCallError(f"Empty openai_responses response from {model!r}")
+                return content
+
+            if protocol == "anthropic":
+                url = ep["anthropic_url"]
+                headers = {
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                    "User-Agent": "apparux-auto-sync/1.0",
+                }
+                if use_bearer_fallback:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                    headers["x-api-key"] = api_key
+                else:
+                    headers["x-api-key"] = api_key
+                payload = {
+                    "model": model,
+                    "max_tokens": anthropic_max_tokens,
                     "system": system_prompt,
                     "messages": [{"role": "user", "content": user_prompt}],
                 }
@@ -627,34 +811,42 @@ def _call_single_model(
                     payload["temperature"] = temperature
                 data = _http_post_json(url, headers, payload, timeout)
                 blocks = data.get("content", [])
-                text_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-                content = "".join(text_parts)
+                content = "".join(
+                    b.get("text", "")
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
                 if not content.strip():
-                    raise RuntimeError(f"Empty response from Anthropic model {model!r}")
+                    raise ProtocolCallError(f"Empty anthropic response from {model!r}")
                 return content
 
-            # gemini
-            url = normalize_gemini_url(cfg["base_url"], model)
-            headers = {
-                "x-goog-api-key": api_key,
-                "Content-Type": "application/json",
-                "User-Agent": "apparux-auto-sync/1.0",
-            }
-            gen_cfg: dict[str, Any] = {}
-            if temperature is not None and not omit_temperature:
-                gen_cfg["temperature"] = temperature
-            payload = {
-                "system_instruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            }
-            if gen_cfg:
-                payload["generationConfig"] = gen_cfg
-            data = _http_post_json(url, headers, payload, timeout)
-            parts = data["candidates"][0]["content"]["parts"]
-            content = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-            if not content.strip():
-                raise RuntimeError(f"Empty response from Gemini model {model!r}")
-            return content
+            if protocol == "gemini":
+                url = gemini_generate_url(cfg["base_url"], model, api_key)
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": "apparux-auto-sync/1.0",
+                }
+                if use_bearer_fallback:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                    headers["x-goog-api-key"] = api_key
+                else:
+                    headers["x-goog-api-key"] = api_key
+                gen_cfg: dict[str, Any] = {}
+                if temperature is not None and not omit_temperature:
+                    gen_cfg["temperature"] = temperature
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                }
+                if gen_cfg:
+                    payload["generationConfig"] = gen_cfg
+                data = _http_post_json(url, headers, payload, timeout)
+                content = _extract_gemini_text(data)
+                if not content.strip():
+                    raise ProtocolCallError(f"Empty gemini response from {model!r}")
+                return content
+
+            raise ProtocolCallError(f"Unknown protocol: {protocol!r}")
 
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -662,57 +854,89 @@ def _call_single_model(
                 err_body = e.read().decode("utf-8", errors="replace")[:600]
             except Exception:
                 pass
-            # Reasoning models (e.g. o3/gpt-5) may reject custom temperature
-            if e.code == 400 and not omit_temperature and "temperature" in err_body.lower():
-                log(f"Model {model!r} rejected temperature; retrying without temperature")
+            low_err = err_body.lower()
+
+            # Parameter self-adaptation on the same protocol/model
+            if e.code == 400 and not omit_temperature and "temperature" in low_err:
+                log(f"({model}, {protocol}) rejected temperature; retrying without temperature")
                 omit_temperature = True
                 continue
-            last_err = RuntimeError(f"Model {model!r} HTTP {e.code}: {err_body}")
-            # Fast-fail to next fallback model on non-transient model/channel errors (400/403/404)
-            if e.code in {400, 403, 404}:
+            if e.code == 400 and protocol == "anthropic" and anthropic_max_tokens > 8192 and "max_tokens" in low_err:
+                log(f"({model}, {protocol}) rejected max_tokens={anthropic_max_tokens}; retrying with 8192")
+                anthropic_max_tokens = 8192
+                continue
+            # Custom relays sometimes require Bearer auth on Anthropic/Gemini native routes
+            if e.code in {401, 403} and protocol in {"anthropic", "gemini"} and not use_bearer_fallback:
+                log(f"({model}, {protocol}) returned HTTP {e.code}; retrying with Bearer + native auth header")
+                use_bearer_fallback = True
+                continue
+
+            route_dead = e.code in {405, 501} or (
+                e.code == 404
+                and any(tok in low_err for tok in ("not found", "404 page", "unknown path", "invalid url", "cannot post"))
+                and "model" not in low_err
+            )
+            last_err = ProtocolCallError(
+                f"({model}, {protocol}) HTTP {e.code}: {err_body}",
+                status_code=e.code,
+                route_unsupported=route_dead,
+            )
+            if e.code in {400, 401, 403, 404, 405, 501}:
                 raise last_err from None
             if e.code in {429, 500, 502, 503, 504} and attempt < 2:
-                wait = 5
-                log(f"Model {model!r} transient HTTP {e.code}, retrying in {wait}s...")
-                time.sleep(wait)
+                log(f"({model}, {protocol}) transient HTTP {e.code}, retrying in 5s...")
+                time.sleep(5)
                 continue
             raise last_err from None
+
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as e:
-            last_err = RuntimeError(f"Model {model!r} call error: {e}")
+            last_err = ProtocolCallError(f"({model}, {protocol}) call error: {e}")
             if attempt < 2:
                 time.sleep(5)
                 continue
             raise last_err from None
 
-    raise last_err or RuntimeError(f"Model {model!r} failed")
+    raise last_err or ProtocolCallError(f"({model}, {protocol}) failed")
 
 
 def call_llm(system_prompt: str, user_prompt: str) -> str:
-    global _RESOLVED_MODEL_CHAIN
+    global _ACTIVE_PAIR, _RESOLVED_MODEL_CHAIN
     cfg = get_ai_config()
     if not cfg["api_key"]:
         raise RuntimeError("AI_API_KEY secret is not configured")
 
-    chain = list(resolve_model_chain(cfg))
+    # Fast path: reuse proven working (model, protocol) pair first
     errors: list[str] = []
-
-    for idx, model in enumerate(chain):
+    if _ACTIVE_PAIR is not None:
+        m, p = _ACTIVE_PAIR
         try:
-            result = _call_single_model(cfg, model, system_prompt, user_prompt)
-            # Promote the working model to index 0 for subsequent calls in this run
-            if idx > 0 and _RESOLVED_MODEL_CHAIN is not None and model in _RESOLVED_MODEL_CHAIN:
-                _RESOLVED_MODEL_CHAIN.remove(model)
-                _RESOLVED_MODEL_CHAIN.insert(0, model)
-                log(f"Switched active model to fallback {model!r} for remaining steps")
-            return result
-        except Exception as e:
+            return _call_model_via_protocol(cfg, m, p, system_prompt, user_prompt)
+        except ProtocolCallError as e:
             errors.append(str(e))
-            if idx + 1 < len(chain):
-                log(f"Model {model!r} failed ({e}); falling back to {chain[idx + 1]!r}...")
-            else:
-                log(f"Model {model!r} failed ({e}); no more fallback models.")
+            log(f"Cached ({m!r}, {p}) failed ({e}); probing alternatives...")
+            _ACTIVE_PAIR = None
 
-    raise RuntimeError("All candidate AI models failed:\n" + "\n".join(f"- {err}" for err in errors))
+    chain = list(resolve_model_chain(cfg))
+    for model in chain:
+        protos = protocols_for_model(cfg, model)
+        for proto in protos:
+            try:
+                result = _call_model_via_protocol(cfg, model, proto, system_prompt, user_prompt)
+                _ACTIVE_PAIR = (model, proto)
+                if _RESOLVED_MODEL_CHAIN is not None and model in _RESOLVED_MODEL_CHAIN and _RESOLVED_MODEL_CHAIN[0] != model:
+                    _RESOLVED_MODEL_CHAIN.remove(model)
+                    _RESOLVED_MODEL_CHAIN.insert(0, model)
+                log(f"Active AI route locked: model={model!r} protocol={proto!r}")
+                return result
+            except ProtocolCallError as e:
+                errors.append(str(e))
+                if e.route_unsupported:
+                    _UNSUPPORTED_PROTOCOLS.add(proto)
+                    log(f"Protocol {proto!r} route appears disabled on this endpoint; switching protocol...")
+                else:
+                    log(f"Attempt ({model!r}, {proto}) failed ({e}); trying next...")
+
+    raise RuntimeError("All candidate models/protocols failed:\n" + "\n".join(f"- {err}" for err in errors[:12]))
 
 
 # ---------------------------------------------------------------------------
@@ -1475,14 +1699,19 @@ def cmd_bump_version(args: argparse.Namespace) -> int:
 def cmd_check_config(_args: argparse.Namespace) -> int:
     cfg = get_ai_config()
     has_key = bool(cfg["api_key"])
+    ep = parse_api_endpoints(cfg["base_url"], cfg["api_key"])
     chain = resolve_model_chain(cfg, force_refresh=True) if has_key else []
+    primary_protos = protocols_for_model(cfg, chain[0]) if chain else list(ALL_PROTOCOLS)
     info = {
         "provider": cfg["provider"],
         "model_spec": cfg["model_spec"],
         "prefer": cfg["prefer"],
         "custom_base_url": bool(cfg["base_url"]),
+        "v1_base": ep["v1_base"],
+        "gemini_base": ep["gemini_base"],
         "has_api_key": has_key,
         "resolved_chain": chain,
+        "primary_protocol_order": primary_protos,
     }
     log(f"AI config: {json.dumps(info)}")
     gh_out = os.environ.get("GITHUB_OUTPUT")

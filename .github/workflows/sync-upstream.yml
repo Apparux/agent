@@ -43,7 +43,7 @@ jobs:
       GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
       HAS_PAT: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
-      AI_PROVIDER: ${{ vars.AI_PROVIDER || 'openai' }}
+      AI_PROVIDER: ${{ vars.AI_PROVIDER || 'auto' }}
       AI_BASE_URL: ${{ vars.AI_BASE_URL || '' }}
       AI_MODEL: ${{ inputs.ai_model || vars.AI_MODEL || 'auto' }}
       AI_MODEL_PREFER: ${{ vars.AI_MODEL_PREFER || '' }}
