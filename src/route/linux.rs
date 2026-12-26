@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::time::{timeout_at, Instant};
@@ -12,6 +13,8 @@ use tokio::time::{timeout_at, Instant};
 use super::Trace;
 
 const MAX_HOPS: u8 = 30;
+const WAVE_SIZE: u8 = 6;
+const RETRY_MAX_TTL: u8 = 19;
 const HOP_WAIT: Duration = Duration::from_millis(450);
 const ROUND_LIMIT: Duration = Duration::from_secs(28);
 
@@ -141,36 +144,123 @@ async fn hop(ip: IpAddr, ttl: u8, echo: bool) -> io::Result<Reply> {
     }
 }
 
+enum HopOutcome {
+    Hop(IpAddr),
+    Reached,
+    Unreachable(IpAddr),
+    Error(&'static str),
+    Timeout,
+}
+
+async fn probe_ttl(ip: IpAddr, ttl: u8, echo: bool, deadline: Instant) -> HopOutcome {
+    let now = Instant::now();
+    if now >= deadline {
+        return HopOutcome::Timeout;
+    }
+    match timeout_at(deadline.min(now + HOP_WAIT), hop(ip, ttl, echo)).await {
+        Ok(Ok(Reply::Hop(from))) => HopOutcome::Hop(from),
+        Ok(Ok(Reply::Reached)) => HopOutcome::Reached,
+        Ok(Ok(Reply::Unreachable(from))) => HopOutcome::Unreachable(from),
+        Ok(Err(e)) => HopOutcome::Error(match e.raw_os_error() {
+            Some(libc::EAFNOSUPPORT) if ip.is_ipv6() && ttl == 1 => "no_ipv6",
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL) => "unreachable",
+            Some(libc::EACCES | libc::EPERM) => "permission_denied",
+            _ => "probe_unavailable",
+        }),
+        Err(_) => HopOutcome::Timeout,
+    }
+}
+
 async fn walk(ip: IpAddr, echo: bool, deadline: Instant) -> Trace {
     let mut trace = Trace::default();
-    for ttl in 1..=MAX_HOPS {
-        let now = Instant::now();
-        if now >= deadline {
+    // Probe TTL 1 alone first so immediate local errors (`no_ipv6`, `permission_denied`,
+    // `unreachable`) and single-hop targets return without opening extra sockets.
+    match probe_ttl(ip, 1, echo, deadline).await {
+        HopOutcome::Hop(from) => trace.hops.push(Some(from)),
+        HopOutcome::Reached => {
+            trace.hops.push(Some(ip));
+            trace.reached = true;
+            return trace;
+        }
+        HopOutcome::Unreachable(from) => {
+            trace.hops.push(Some(from));
+            trace.error = Some("unreachable");
+            return trace;
+        }
+        HopOutcome::Error(code) => {
+            trace.error = Some(code);
+            return trace;
+        }
+        HopOutcome::Timeout => trace.hops.push(None),
+    }
+
+    let mut start = 2u8;
+    while start <= MAX_HOPS {
+        if Instant::now() >= deadline {
             break;
         }
-        match timeout_at(deadline.min(now + HOP_WAIT), hop(ip, ttl, echo)).await {
-            Ok(Ok(Reply::Hop(from))) => trace.hops.push(Some(from)),
-            Ok(Ok(Reply::Reached)) => {
-                trace.hops.push(Some(ip));
-                trace.reached = true;
-                return trace;
+        let end = start.saturating_add(WAVE_SIZE - 1).min(MAX_HOPS);
+        let len = usize::from(end - start + 1);
+        let mut outcomes: Vec<HopOutcome> = (0..len).map(|_| HopOutcome::Timeout).collect();
+        {
+            let mut batch: FuturesUnordered<_> = (start..=end)
+                .map(|ttl| async move { (ttl, probe_ttl(ip, ttl, echo, deadline).await) })
+                .collect();
+            while let Some((ttl, outcome)) = batch.next().await {
+                outcomes[usize::from(ttl - start)] = outcome;
             }
-            Ok(Ok(Reply::Unreachable(from))) => {
-                trace.hops.push(Some(from));
-                trace.error = Some("unreachable");
-                return trace;
-            }
-            Ok(Err(e)) => {
-                trace.error = Some(match e.raw_os_error() {
-                    Some(libc::EAFNOSUPPORT) if ip.is_ipv6() && trace.hops.is_empty() => "no_ipv6",
-                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL) => "unreachable",
-                    Some(libc::EACCES | libc::EPERM) => "permission_denied",
-                    _ => "probe_unavailable",
-                });
-                return trace;
-            }
-            Err(_) => trace.hops.push(None),
         }
+
+        let stop_idx = outcomes
+            .iter()
+            .position(|o| {
+                matches!(o, HopOutcome::Reached | HopOutcome::Unreachable(_) | HopOutcome::Error(_))
+            })
+            .unwrap_or(len);
+        let has_signal = trace.hops.iter().any(Option::is_some)
+            || outcomes[..stop_idx].iter().any(|o| matches!(o, HopOutcome::Hop(_)));
+        let should_retry = Instant::now() < deadline
+            && (stop_idx < len || (start <= RETRY_MAX_TTL && (has_signal || start == 2)));
+        if should_retry {
+            let silent: Vec<u8> = outcomes[..stop_idx]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| matches!(o, HopOutcome::Timeout).then_some(start + i as u8))
+                .collect();
+            if !silent.is_empty() {
+                let mut retries: FuturesUnordered<_> = silent
+                    .into_iter()
+                    .map(|ttl| async move { (ttl, probe_ttl(ip, ttl, echo, deadline).await) })
+                    .collect();
+                while let Some((ttl, outcome)) = retries.next().await {
+                    if !matches!(outcome, HopOutcome::Timeout) {
+                        outcomes[usize::from(ttl - start)] = outcome;
+                    }
+                }
+            }
+        }
+
+        for outcome in outcomes {
+            match outcome {
+                HopOutcome::Hop(from) => trace.hops.push(Some(from)),
+                HopOutcome::Timeout => trace.hops.push(None),
+                HopOutcome::Reached => {
+                    trace.hops.push(Some(ip));
+                    trace.reached = true;
+                    return trace;
+                }
+                HopOutcome::Unreachable(from) => {
+                    trace.hops.push(Some(from));
+                    trace.error = Some("unreachable");
+                    return trace;
+                }
+                HopOutcome::Error(code) => {
+                    trace.error = Some(code);
+                    return trace;
+                }
+            }
+        }
+        start = end.saturating_add(1);
     }
     trace.error = Some("timeout");
     trace
@@ -183,8 +273,12 @@ fn stronger(left: (IpAddr, Trace), right: (IpAddr, Trace)) -> (IpAddr, Trace) {
     };
     let (a, first) = rank(&left);
     let (b, second) = rank(&right);
-    let conflict =
-        left.1.conflict || right.1.conflict || (first != second && first != "unknown" && second != "unknown");
+    let conflict = left.1.conflict
+        || right.1.conflict
+        || (first != second
+            && first != "unknown"
+            && second != "unknown"
+            && !super::classify::compatible_labels(first, second));
     let (ip, mut path) = if b > a { right } else { left };
     path.conflict = conflict;
     (ip, path)

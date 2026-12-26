@@ -1,6 +1,7 @@
 mod classify;
 #[cfg(target_os = "linux")]
 mod linux;
+mod ptr;
 
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -114,7 +115,10 @@ async fn probe(target: Target) -> Reading {
     let (destination, trace) =
         (candidates[0], Trace { error: Some("unsupported_platform"), ..Trace::default() });
     if trace.hops.iter().any(Option::is_some) {
-        let (label, inferred, _) = classify::classify(&trace.hops, destination, trace.reached);
+        let ptr_targets = classify::ptr_candidates(&trace.hops, destination);
+        let ptrs = ptr::lookup_many(&ptr_targets).await;
+        let (label, inferred, _) =
+            classify::classify_with_ptrs(&trace.hops, destination, trace.reached, &ptrs);
         if trace.reached || label != "unknown" {
             reading.route = Some(label);
             reading.inferred = inferred || trace.conflict;
